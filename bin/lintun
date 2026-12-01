@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Lintun launcher. Works from a source checkout (bin/lintun), a ./install.sh copy
+(~/.local/share/lintun) or the .deb (/usr/lib/lintun), found relative to this file."""
+import os
+import sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, root)
+# The .deb bundles PySide6 here (Mint 22 / Ubuntu 24.04 do not package it).
+vendor = os.path.join(root, "vendor")
+if os.path.isdir(vendor):
+    sys.path.insert(1, vendor)
+
+try:
+    import PySide6.QtWidgets, PySide6.QtNetwork, PySide6.QtSvg  # noqa: F401,E401
+except ImportError:
+    venv = os.path.join(root, "venv")
+    venv_python = os.path.join(venv, "bin", "python3")
+    # The venv's python3 is a symlink to the system one, so compare prefixes, not binaries.
+    if os.access(venv_python, os.X_OK) and os.path.realpath(sys.prefix) != os.path.realpath(venv):
+        os.execv(venv_python, [venv_python, os.path.realpath(__file__)] + sys.argv[1:])
+    sys.stderr.write("Lintun needs PySide6. Run ./install.sh, or: pip install PySide6-Essentials\n")
+    sys.exit(1)
+
+from lintun.__main__ import main  # noqa: E402
+
+sys.exit(main())

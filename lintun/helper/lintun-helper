@@ -1,0 +1,465 @@
+#!/usr/bin/python3 -I
+"""lintun-helper: start and stop OpenVPN for Lintun without an
+administrator password.
+
+Installed root-owned (by the .deb in /usr/libexec/lintun/, by setup-helper.sh
+in /usr/local/libexec/lintun/) together with a polkit policy that lets users of an active local session run it through pkexec without
+authenticating. Because of that, this program must never let its caller run
+anything as root other than a *sanitised* OpenVPN client:
+
+* The profile and every file it references are read with the caller's own
+  uid/gid (in a forked child), so it cannot be used to read root-only files.
+* Only a whitelist of ordinary client options is kept. Scripts, plugins,
+  includes, file writes, management, user/group/chroot etc. are dropped; every
+  referenced certificate/key is embedded inline. Each argument is re-quoted, so
+  OpenVPN sees exactly the tokens that were checked.
+* The OpenVPN command line (management socket, log, pid file, DNS script) is
+  built here from fixed paths under /run/lintun/<uid>/, which is
+  root-owned, so the caller cannot redirect any root write via symlinks.
+
+Usage (through pkexec):
+    lintun-helper connect <profile-id> <config-path> --dns|--no-dns
+    lintun-helper stop <profile-id>
+    lintun-helper version
+"""
+
+import base64
+import json
+import os
+import pwd
+import re
+import signal
+import stat
+import sys
+
+VERSION = 1
+# Our own root-owned directory; it also holds dns-resolved.sh.
+INSTALL_DIR = os.path.dirname(os.path.abspath(__file__))
+RUN_ROOT = "/run/lintun"
+MAX_CONFIG = 1 << 20
+MAX_FILE = 1 << 20
+MAX_REFS = 32
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+INLINE_OPEN = re.compile(r"^\s*<([A-Za-z0-9-]+)>\s*$")
+
+# Options that are safe for an unprivileged user to set on a client.
+ALLOWED = {
+    "client", "tls-client", "pull", "dev", "dev-type", "proto", "remote", "port", "rport",
+    "remote-random", "remote-random-hostname", "resolv-retry", "nobind", "persist-key",
+    "persist-tun", "persist-remote-ip", "float", "remote-cert-tls", "remote-cert-ku",
+    "remote-cert-eku", "ns-cert-type", "verify-x509-name", "cipher", "data-ciphers",
+    "data-ciphers-fallback", "ncp-ciphers", "ncp-disable", "auth", "key-direction",
+    "tls-version-min", "tls-version-max", "tls-cipher", "tls-ciphersuites", "tls-groups",
+    "ecdh-curve", "tls-cert-profile", "tls-timeout", "hand-window", "tran-window", "reneg-sec",
+    "reneg-bytes", "reneg-pkts", "replay-window", "mute-replay-warnings", "comp-lzo", "compress",
+    "allow-compression", "comp-noadapt", "verb", "mute", "ping", "ping-restart", "ping-exit",
+    "ping-timer-rem", "keepalive", "inactive", "explicit-exit-notify", "connect-retry",
+    "connect-retry-max", "connect-timeout", "server-poll-timeout", "tun-mtu", "tun-mtu-extra",
+    "tun-mtu-max", "link-mtu", "mssfix", "fragment", "mtu-disc", "sndbuf", "rcvbuf", "fast-io",
+    "txqueuelen", "topology", "route", "route-ipv6", "route-nopull", "route-gateway",
+    "route-ipv6-gateway", "route-metric", "route-delay", "redirect-gateway", "redirect-private",
+    "block-ipv6", "allow-recursive-routing", "max-routes", "dhcp-option", "dns", "pull-filter",
+    "push-peer-info", "auth-nocache", "static-challenge", "auth-user-pass", "http-proxy",
+    "http-proxy-option", "http-proxy-retry", "socks-proxy", "socks-proxy-retry",
+    "peer-fingerprint", "verify-hash", "tun-ipv6", "disable-dco", "single-session", "tls-exit",
+    "allow-pull-fqdn", "auth-token-user", "x509-username-field", "remap-usr1",
+    # file references, embedded inline below
+    "ca", "cert", "key", "extra-certs", "tls-auth", "tls-crypt", "tls-crypt-v2", "pkcs12",
+    "crl-verify", "secret",
+}
+# Options allowed inside a <connection> block.
+CONNECTION_ALLOWED = {
+    "remote", "proto", "port", "rport", "nobind", "float", "connect-retry", "connect-retry-max",
+    "connect-timeout", "explicit-exit-notify", "http-proxy", "http-proxy-option", "socks-proxy",
+    "link-mtu", "tun-mtu", "tun-mtu-extra", "mssfix", "fragment", "server-poll-timeout",
+}
+# Directive -> inline tag; their first argument is a file to embed.
+FILE_OPTIONS = {"ca", "cert", "key", "extra-certs", "tls-auth", "tls-crypt", "tls-crypt-v2",
+                "pkcs12", "crl-verify", "secret"}
+INLINE_ALLOWED = FILE_OPTIONS | {"auth-user-pass", "http-proxy-user-pass", "peer-fingerprint"}
+# Dropped without a note: Windows-only or overridden by this helper.
+QUIET_DROP = {"block-outside-dns", "register-dns", "ip-win32", "route-method", "tap-sleep",
+              "dhcp-renew", "dhcp-release", "win-sys", "auth-retry", "ignore-unknown-option",
+              "bind", "lport", "local", "mark", "bind-dev"}
+
+
+class HelperError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- parsing
+def tokens(line: str) -> list:
+    """Split a config line into tokens (quotes and backslash escapes)."""
+    out, i, n = [], 0, len(line)
+    while i < n:
+        c = line[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c in "#;":
+            break
+        tok = []
+        if c in "\"'":
+            q, i, closed = c, i + 1, False
+            while i < n:
+                ch = line[i]
+                if q == '"' and ch == "\\" and i + 1 < n:
+                    tok.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == q:
+                    i, closed = i + 1, True
+                    break
+                tok.append(ch)
+                i += 1
+            if not closed:
+                raise HelperError("unterminated quote in: " + line.strip()[:80])
+        else:
+            while i < n and not line[i].isspace():
+                if line[i] == "\\" and i + 1 < n:
+                    tok.append(line[i + 1])
+                    i += 2
+                    continue
+                tok.append(line[i])
+                i += 1
+        out.append("".join(tok))
+    return out
+
+
+def parse(text: str) -> list:
+    """Return items ("opt", name, args) and ("inline", tag, content)."""
+    items, lines, i = [], text.splitlines(), 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        m = INLINE_OPEN.match(line)
+        if m:
+            tag, body = m.group(1), []
+            while i < len(lines) and lines[i].strip() != f"</{tag}>":
+                body.append(lines[i])
+                i += 1
+            if i >= len(lines):
+                raise HelperError(f"<{tag}> block is not closed")
+            i += 1
+            items.append(("inline", tag, "\n".join(body)))
+            continue
+        toks = tokens(line)
+        if toks:
+            name = toks[0][2:] if toks[0].startswith("--") else toks[0]
+            items.append(("opt", name, toks[1:]))
+    return items
+
+
+def file_refs(items: list) -> list:
+    refs = []
+    for kind, name, args in items:
+        if kind == "opt" and name in FILE_OPTIONS and args and args[0] != "[inline]":
+            refs.append(args[0])
+    return refs[:MAX_REFS]
+
+
+def quote(tok: str) -> str:
+    if any(ord(c) < 32 or ord(c) == 127 for c in tok):
+        raise HelperError("control characters in an option argument")
+    return '"' + tok.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def emit(name: str, args: list) -> str:
+    if not NAME_RE.match(name):
+        raise HelperError("invalid option name")
+    return " ".join([name] + [quote(a) for a in args])
+
+
+def check_inline(tag: str, content: str) -> str:
+    content = content.replace("\r", "").strip("\n")
+    if any(l.lstrip().startswith("<") for l in content.splitlines()):
+        raise HelperError(f"unexpected markup inside <{tag}>")
+    if any(ord(c) < 32 and c not in "\n\t" for c in content):
+        raise HelperError(f"control characters inside <{tag}>")
+    return content
+
+
+def sanitize(text: str, files: dict) -> tuple:
+    """Return (config text, notes). ``files`` maps a reference to its bytes."""
+    items = parse(text)
+    out, notes = ["# Sanitised by lintun-helper"], []
+    dropped = []
+
+    def drop(name, why=""):
+        if name not in QUIET_DROP and name not in dropped:
+            dropped.append(name)
+            if why:
+                notes.append(why)
+
+    for kind, name, args in items:
+        if kind == "inline":
+            if name == "connection":
+                out.append("<connection>")
+                for k2, n2, a2 in parse(args):
+                    if k2 == "opt" and n2 in CONNECTION_ALLOWED:
+                        if n2 in ("http-proxy", "socks-proxy"):
+                            a2 = a2[:2]
+                        out.append(emit(n2, a2))
+                    else:
+                        drop(n2)
+                out.append("</connection>")
+            elif name in INLINE_ALLOWED:
+                out += [f"<{name}>", check_inline(name, args), f"</{name}>"]
+            else:
+                drop(f"<{name}>")
+            continue
+        if name not in ALLOWED:
+            drop(name)
+            continue
+        if name in FILE_OPTIONS:
+            if not args:
+                raise HelperError(f"'{name}' needs a file")
+            if name in ("tls-auth", "secret") and len(args) > 1:
+                if args[1] not in ("0", "1"):
+                    raise HelperError(f"invalid key direction for '{name}'")
+                out.append(emit("key-direction", [args[1]]))
+            if args[0] == "[inline]":
+                continue
+            if name == "crl-verify" and len(args) > 1:
+                drop("crl-verify dir", "Ignored 'crl-verify … dir' (directory mode is not supported).")
+                continue
+            data = files.get(args[0])
+            if data is None:
+                raise HelperError(f"cannot read the file for '{name}': {args[0]}")
+            if name == "pkcs12":
+                body = base64.encodebytes(data).decode().strip()
+            else:
+                try:
+                    body = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise HelperError(f"the file for '{name}' is not a PEM text file") from None
+            out += [f"<{name}>", check_inline(name, body), f"</{name}>"]
+            continue
+        if name == "auth-user-pass" and args:
+            notes.append("The saved credentials file of 'auth-user-pass' is ignored; "
+                         "you are asked for username and password instead.")
+            args = []
+        elif name == "http-proxy" and len(args) > 2:
+            if args[2] not in ("auto", "auto-nct", "stdin"):
+                notes.append("The HTTP proxy credentials file is ignored; you are asked instead.")
+                args = args[:2] + ["stdin"] + args[3:4]
+        elif name == "socks-proxy" and len(args) > 2:
+            notes.append("The SOCKS proxy credentials file is ignored.")
+            args = args[:2]
+        elif name == "dev" and (len(args) != 1 or not re.match(r"^[A-Za-z0-9_.-]{1,15}$", args[0])):
+            raise HelperError("invalid 'dev' name")
+        elif name == "key-direction" and args[:1] not in (["0"], ["1"]):
+            raise HelperError("invalid 'key-direction'")
+        out.append(emit(name, args))
+    # Never bind a local port as root.
+    out.append("nobind")
+    if dropped:
+        notes.insert(0, "Options not allowed without an administrator password were ignored: "
+                        + ", ".join(dropped))
+    return "\n".join(out) + "\n", notes
+
+
+# ---------------------------------------------------------------- reading as the user
+def read_as_user(pw, config_path: str) -> dict:
+    """Read the profile and its referenced files with the caller's credentials."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:                                    # child
+        try:
+            os.close(r)
+            os.setgroups(os.getgrouplist(pw.pw_name, pw.pw_gid))
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            if os.getuid() != pw.pw_uid or os.geteuid() != pw.pw_uid:
+                os._exit(3)
+            res = {"files": {}}
+            try:
+                text = _read_limited(config_path, MAX_CONFIG).decode("utf-8", "replace")
+                res["config"] = text
+                base = os.path.dirname(config_path)
+                for ref in file_refs(parse(text)):
+                    p = ref if os.path.isabs(ref) else os.path.join(base, ref)
+                    try:
+                        res["files"][ref] = base64.b64encode(_read_limited(p, MAX_FILE)).decode()
+                    except OSError:
+                        pass
+            except (OSError, HelperError) as e:
+                res["error"] = str(e)
+            with os.fdopen(w, "w") as f:
+                json.dump(res, f)
+        finally:
+            os._exit(0)
+    os.close(w)
+    with os.fdopen(r) as f:
+        data = f.read(64 * MAX_FILE)
+    _, status = os.waitpid(pid, 0)
+    if not data or status != 0:
+        raise HelperError("could not read the profile as the calling user")
+    res = json.loads(data)
+    if "error" in res:
+        raise HelperError("cannot read the profile: " + res["error"])
+    files = {k: base64.b64decode(v) for k, v in res["files"].items()}
+    return {"config": res["config"], "files": files}
+
+
+def _read_limited(path: str, limit: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path}: not a regular file")
+        if st.st_size > limit:
+            raise OSError(f"{path}: file too large")
+        return os.read(fd, limit + 1)[:limit]
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- runtime
+def run_dir(uid: int) -> str:
+    """/run/lintun/<uid>: root-owned, not writable by the user."""
+    for d in (RUN_ROOT, f"{RUN_ROOT}/{uid}"):
+        try:
+            os.mkdir(d, 0o755)
+        except FileExistsError:
+            pass
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise HelperError(f"{d} has unsafe ownership or permissions")
+    return f"{RUN_ROOT}/{uid}"
+
+
+def find_openvpn() -> str:
+    for c in ("/usr/sbin/openvpn", "/usr/bin/openvpn", "/usr/local/sbin/openvpn"):
+        if _root_owned_exec(c):
+            return c
+    raise HelperError("OpenVPN is not installed")
+
+
+def _root_owned_exec(path: str) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022 and \
+        bool(st.st_mode & 0o111)
+
+
+def dns_script() -> str | None:
+    try:
+        resolved = os.path.realpath("/etc/resolv.conf").startswith("/run/systemd/resolve/")
+    except OSError:
+        resolved = False
+    cands = [f"{INSTALL_DIR}/dns-resolved.sh"] if resolved else ["/etc/openvpn/update-resolv-conf"]
+    for c in cands:
+        if _root_owned_exec(c):
+            return c
+    return None
+
+
+def openvpn_pids_for(pid_path: str) -> int | None:
+    try:
+        with open(pid_path) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/comm") as f:
+            if f.read().strip() != "openvpn":
+                return None
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    return pid if pid_path.encode() in argv else None
+
+
+def cmd_connect(pw, pid_id: str, config: str, dns_flag: str):
+    if not ID_RE.match(pid_id) or not os.path.isabs(config) or dns_flag not in ("--dns", "--no-dns"):
+        raise HelperError("invalid arguments")
+    d = run_dir(pw.pw_uid)
+    sock, pidf, log = (f"{d}/{pid_id}.{ext}" for ext in ("sock", "pid", "log"))
+    if openvpn_pids_for(pidf):
+        raise HelperError("this profile is already connected")
+    for p in (sock, pidf, log):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    # The log belongs to the user (readable by the GUI); the directory does not,
+    # so the user cannot swap it for a link.
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.fchown(fd, pw.pw_uid, pw.pw_gid)
+    logf = os.fdopen(fd, "w")
+    try:
+        data = read_as_user(pw, config)
+        text, notes = sanitize(data["config"], data["files"])
+        openvpn = find_openvpn()
+    except HelperError as e:
+        logf.write(f"[helper] Error: {e}\n")
+        logf.close()
+        raise SystemExit(1)
+    for n in notes:
+        logf.write(f"[helper] {n}\n")
+    logf.close()
+
+    mfd = os.memfd_create("lintun-config", 0)     # inherited by OpenVPN, never on disk
+    os.write(mfd, text.encode())
+    os.lseek(mfd, 0, os.SEEK_SET)
+    args = [openvpn, "--config", f"/proc/self/fd/{mfd}",
+            "--log-append", log,
+            "--management", sock, "unix",
+            "--management-client-user", pw.pw_name,
+            "--management-query-passwords",
+            "--management-hold",
+            "--management-log-cache", "1000",
+            "--auth-retry", "interact",
+            "--writepid", pidf,
+            "--setenv", "IV_GUI_VER", f"lintun_helper{VERSION}",
+            "--setenv", "IV_SSO", "openurl,webauth,crtext"]
+    if dns_flag == "--dns":
+        script = dns_script()
+        if script:
+            args += ["--script-security", "2", "--up", script, "--down", script,
+                     "--down-pre", "--up-restart"]
+    os.chdir(d)
+    os.umask(0o077)
+    os.execve(openvpn, args, {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"})
+
+
+def cmd_stop(pw, pid_id: str):
+    if not ID_RE.match(pid_id):
+        raise HelperError("invalid arguments")
+    pid = openvpn_pids_for(f"{RUN_ROOT}/{pw.pw_uid}/{pid_id}.pid")
+    if not pid:
+        raise HelperError("no running OpenVPN for this profile")
+    os.kill(pid, signal.SIGTERM)
+
+
+def main(argv: list) -> int:
+    if len(argv) >= 2 and argv[1] == "version":
+        print(VERSION)
+        return 0
+    if os.geteuid() != 0:
+        print("lintun-helper must be run through pkexec", file=sys.stderr)
+        return 2
+    try:
+        uid = int(os.environ["PKEXEC_UID"])
+        pw = pwd.getpwuid(uid)
+    except (KeyError, ValueError):
+        print("lintun-helper must be run through pkexec", file=sys.stderr)
+        return 2
+    try:
+        if len(argv) == 5 and argv[1] == "connect":
+            cmd_connect(pw, argv[2], argv[3], argv[4])
+        elif len(argv) == 3 and argv[1] == "stop":
+            cmd_stop(pw, argv[2])
+        else:
+            print(__doc__.split("Usage", 1)[1], file=sys.stderr)
+            return 2
+    except HelperError as e:
+        print(f"lintun-helper: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,1723 @@
+"""Main window: sidebar navigation, Connections / Log / Settings pages, tray icon."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QProcess, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QIntValidator, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton,
+                               QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
+                               QWidget)
+
+from . import APP_NAME, APP_TAGLINE, __version__, theme
+from .connection import (CONNECTED, CONNECTING, DISCONNECTED, DISCONNECTING, RECONNECTING, STARTING,
+                         Connection, format_bytes, format_duration)
+from .dialogs import CredentialsDialog, LicenseDialog, ProfileSettingsDialog, TextPromptDialog
+from .paths import (find_dns_script, find_openvpn, find_pkexec, helper_installed,
+                    helper_setup_script, profiles_dir)
+from .profiles import ProfileStore, build_config, config_has_directive, read_pem, referenced_files
+from .theme import T
+from .widgets import (Dot, ElideLabel, FileField, MessageDialog, ProfileRow, Segmented, StatTile, StatusOrb, SwitchRow,
+                      Toast, ask, button, card, restyle_button)
+
+STATE_LABELS = {
+    DISCONNECTED: "Disconnected",
+    STARTING: "Starting",
+    CONNECTING: "Connecting",
+    RECONNECTING: "Reconnecting",
+    DISCONNECTING: "Disconnecting",
+    CONNECTED: "Connected",
+}
+# Logical pages. The sidebar has three entries; Configuration (Settings, VPN, Log) and
+# About (About, Licenses) are split into tabs.
+PAGE_CONNECTIONS, PAGE_ADD, PAGE_LOG, PAGE_SETTINGS, PAGE_ABOUT, PAGE_LICENSES = range(6)
+_TABS = {
+    1: ((PAGE_SETTINGS, 'Settings', 'sliders'), (PAGE_ADD, 'VPN', 'plus'), (PAGE_LOG, 'Log', 'log')),
+    2: ((PAGE_ABOUT, 'About', 'info'), (PAGE_LICENSES, 'Licenses', 'file_text')),
+}
+_ROUTES = {PAGE_CONNECTIONS: (0, None)}
+_ROUTES.update({page: (top, n) for top, tabs in _TABS.items() for n, (page, _, _) in enumerate(tabs)})
+LICENSE_DIR = Path(__file__).resolve().parent / 'licenses'
+
+CONTACT_EMAIL = 'vlad@minimax-converter.com'
+DONATE_PAYPAL = 'https://paypal.me/mtstech'
+DONATE_CRYPTO = (
+    ('Bitcoin (BTC)', '1P7drxDQALyJDm8rCVSuhEXkiS5LnYFpRr'),
+    ('Ethereum (ETH)', '0x21E4cC6BEf890000B1cD52e23F426382d5651B92'),
+)
+
+
+def _page() -> QWidget:
+    w = QWidget()
+    w.setObjectName('page')
+    w.setAttribute(Qt.WA_StyledBackground, True)
+    return w
+
+
+def _header(title: str, subtitle: str):
+    box = QVBoxLayout()
+    box.setSpacing(4)
+    t = QLabel(title)
+    t.setObjectName('title')
+    s = QLabel(subtitle)
+    s.setObjectName('muted')
+    s.setWordWrap(True)
+    box.addWidget(t)
+    box.addWidget(s)
+    return box, t, s
+
+
+class MainWindow(QWidget):
+    def __init__(self, store: ProfileStore):
+        super().__init__()
+        self.store = store
+        self.connections: dict[str, Connection] = {}
+        self._auth_retry: dict[str, bool] = {}
+        self._quitting = False
+        self._dialogs: dict[str, list] = {}       # pid -> open prompt dialogs
+        self._was_up: set[str] = set()            # pids that reached CONNECTED
+        self._errors: dict[str, str] = {}         # pid -> last failure shown in the card
+        self.tray = None
+        self._tray_tries = 0
+        self._icon_labels: list[QLabel] = []
+        self._page = PAGE_CONNECTIONS
+        self._last_tab = {top: tabs[0][0] for top, tabs in _TABS.items()}   # tab shown per sidebar entry
+        self._tabsets: dict[int, tuple] = {}
+
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(theme.app_icon())
+        self.resize(1100, 720)
+        self.setMinimumSize(1100, 700)
+        self.setAcceptDrops(True)
+
+        theme.set_dark(self.store.settings.get('dark', True))
+        self._build()
+        self.toast = Toast(self)
+
+        for prof in self.store.profiles:
+            self._ensure_connection(prof.id)
+        self._refresh_list()
+        self._build_tray()
+        for conn in self.connections.values():
+            conn.try_reattach()
+
+        self._tick = QTimer(self)
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(self._update_details)
+        self._tick.start()
+
+        QShortcut(QKeySequence('Ctrl+O'), self, activated=self.import_profiles)
+        QShortcut(QKeySequence('Ctrl+N'), self, activated=lambda: self.show_page(PAGE_ADD))
+        QShortcut(QKeySequence('Ctrl+Q'), self, activated=self.quit)
+        QShortcut(QKeySequence('Ctrl+L'), self, activated=lambda: self.show_page(PAGE_LOG))
+
+        self.restyle()
+        self.show_page(PAGE_CONNECTIONS)
+        self._check_environment()
+
+    # ================================================================ layout
+    def _build(self):
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._build_sidebar())
+        self.pages = QStackedWidget()
+        self.pages.setObjectName('page')
+        self.pages.addWidget(self._build_connections())
+        self.pages.addWidget(self._tabbed_page(1, 'Configuration',
+                                               (self._build_settings(), self._build_add(), self._build_log())))
+        self.pages.addWidget(self._tabbed_page(2, 'About', (self._build_about(), self._build_licenses())))
+        root.addWidget(self.pages, 1)
+
+    def _build_sidebar(self):
+        side = QFrame()
+        side.setObjectName('side')
+        side.setFixedWidth(240)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(18, 20, 18, 18)
+        sl.setSpacing(4)
+        brand = QHBoxLayout()
+        brand.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(theme.app_icon().pixmap(36, 36))
+        name = QLabel(APP_NAME)
+        name.setObjectName('brand')
+        brand.addWidget(logo)
+        brand.addWidget(name, 1)
+        sl.addLayout(brand)
+        sl.addSpacing(18)
+        self.nav = []
+        for i, (text, ic) in enumerate((('Connections', 'shield'), ('Configuration', 'cog'), ('About', 'info'))):
+            b = QPushButton('  ' + text)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setIconSize(QSize(18, 18))
+            b._nav_icon = ic
+            b.clicked.connect(lambda _=False, i=i: self.show_page(
+                self._last_tab.get(i, PAGE_CONNECTIONS)))
+            sl.addWidget(b)
+            self.nav.append(b)
+        sl.addStretch(1)
+
+        cap = QLabel('VPN STATUS')
+        cap.setObjectName('cap')
+        sl.addWidget(cap)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.side_dot = Dot(10)
+        dot_box = QVBoxLayout()
+        dot_box.setContentsMargins(0, 5, 0, 0)
+        dot_box.addWidget(self.side_dot)
+        dot_box.addStretch(1)
+        self.side_status = ElideLabel('Not connected')
+        row.addLayout(dot_box)
+        row.addWidget(self.side_status, 1)
+        sl.addLayout(row)
+        self.side_ip = QLabel('')
+        self.side_ip.setObjectName('muted')
+        self.side_ip.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        sl.addWidget(self.side_ip)
+        sl.addSpacing(14)
+        ver = QLabel(f'Version {__version__} · GPL-3.0')
+        ver.setObjectName('muted')
+        ver.setStyleSheet('font-size:11px;')
+        sl.addWidget(ver)
+        return side
+
+    def _build_connections(self):
+        pg = _page()
+        lay = QVBoxLayout(pg)
+        lay.setContentsMargins(34, 26, 34, 28)
+        lay.setSpacing(18)
+        top = QHBoxLayout()
+        hdr, _, _ = _header('Connections', 'Pick a profile and connect. Right-click a profile for more options.')
+        top.addLayout(hdr, 1)
+        imp = button('Add VPN', 'primary', 'plus')
+        imp.clicked.connect(lambda: self.show_page(PAGE_ADD))
+        top.addWidget(imp, 0, Qt.AlignTop)
+        lay.addLayout(top)
+
+        self.env_bar = QFrame()
+        self.env_bar.setObjectName('warnbar')
+        eb = QHBoxLayout(self.env_bar)
+        eb.setContentsMargins(14, 10, 14, 10)
+        self.env_text = QLabel()
+        self.env_text.setWordWrap(True)
+        self.env_text.setTextFormat(Qt.PlainText)
+        self.env_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        eb.addWidget(self.env_text, 1)
+        self.env_bar.hide()
+        lay.addWidget(self.env_bar)
+
+        self.conn_stack = QStackedWidget()
+        lay.addWidget(self.conn_stack, 1)
+
+        # --- empty state
+        empty, el = card()
+        el.setContentsMargins(40, 40, 40, 40)
+        el.addStretch(1)
+        self.empty_icon = QLabel()
+        self.empty_icon.setAlignment(Qt.AlignCenter)
+        el.addWidget(self.empty_icon)
+        t = QLabel('No VPN profiles yet')
+        t.setObjectName('emptytitle')
+        t.setAlignment(Qt.AlignCenter)
+        el.addWidget(t)
+        s = QLabel('Import the .ovpn file you got from your VPN provider or company,\n'
+                   'or simply drop it onto this window.')
+        s.setObjectName('muted')
+        s.setAlignment(Qt.AlignCenter)
+        el.addWidget(s)
+        el.addSpacing(10)
+        b = button('Import .ovpn file', 'primary', 'upload')
+        b.clicked.connect(self.import_profiles)
+        b2 = button('Set up manually', 'plain', 'file_plus')
+        b2.clicked.connect(lambda: self.show_page(PAGE_ADD))
+        brow = QHBoxLayout()
+        brow.setSpacing(10)
+        brow.addStretch(1)
+        brow.addWidget(b)
+        brow.addWidget(b2)
+        brow.addStretch(1)
+        el.addLayout(brow)
+        el.addStretch(2)
+        self.conn_stack.addWidget(empty)
+
+        # --- profiles + detail
+        body = QWidget()
+        bl = QHBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(18)
+        left, ll = card()
+        left.setFixedWidth(232)
+        ll.setContentsMargins(12, 14, 12, 12)
+        ll.setSpacing(6)
+        cap = QLabel('PROFILES')
+        cap.setObjectName('cap')
+        cap.setContentsMargins(8, 0, 0, 4)
+        ll.addWidget(cap)
+        self.list = QListWidget()
+        self.list.setObjectName('profiles')
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._list_menu)
+        self.list.currentItemChanged.connect(lambda *_: self._on_selection())
+        self.list.itemDoubleClicked.connect(lambda *_: self.toggle_current())
+        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setResizeMode(QListWidget.Adjust)      # re-lay out rows when the list resizes
+        self.list.setUniformItemSizes(True)
+        ll.addWidget(self.list, 1)
+        bl.addWidget(left)
+
+        detail, dl = card()
+        dl.setContentsMargins(28, 24, 28, 22)
+        dl.setSpacing(10)
+        self.orb = StatusOrb(132)
+        dl.addWidget(self.orb, 0, Qt.AlignHCenter)
+        self.prof_name = ElideLabel()
+        self.prof_name.setObjectName('profname')
+        self.prof_name.setAlignment(Qt.AlignCenter)
+        dl.addWidget(self.prof_name)
+        self.state_text = QLabel()
+        self.state_text.setObjectName('statetext')
+        self.state_text.setAlignment(Qt.AlignCenter)
+        dl.addWidget(self.state_text)
+        self.detail_text = QLabel()
+        self.detail_text.setObjectName('muted')
+        self.detail_text.setAlignment(Qt.AlignCenter)
+        self.detail_text.setTextFormat(Qt.PlainText)
+        self.detail_text.setWordWrap(True)
+        dl.addWidget(self.detail_text)
+
+        self.err_bar = QFrame()
+        self.err_bar.setObjectName('errbar')
+        erl = QHBoxLayout(self.err_bar)
+        erl.setContentsMargins(14, 10, 10, 10)
+        self.err_text = QLabel()
+        self.err_text.setWordWrap(True)
+        self.err_text.setTextFormat(Qt.PlainText)
+        self.err_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        erl.addWidget(self.err_text, 1)
+        self.err_log = button('Show log', 'dangerghost')
+        self.err_log.clicked.connect(lambda: self.show_page(PAGE_LOG))
+        erl.addWidget(self.err_log, 0, Qt.AlignVCenter)
+        self.err_bar.hide()
+        dl.addWidget(self.err_bar)
+
+        dl.addSpacing(6)
+        self.btn = QPushButton('Connect')
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.setFixedHeight(52)
+        self.btn.setMinimumWidth(230)
+        self.btn.clicked.connect(self.toggle_current)
+        dl.addWidget(self.btn, 0, Qt.AlignHCenter)
+        dl.addSpacing(10)
+
+        tiles = QGridLayout()
+        tiles.setHorizontalSpacing(10)
+        tiles.setVerticalSpacing(10)
+        self.t_ip = StatTile('globe', 'Address')
+        self.t_server = StatTile('server', 'Server')
+        self.t_time = StatTile('clock', 'Uptime')
+        self.t_down = StatTile('down', 'Down')
+        self.t_up = StatTile('up', 'Up')
+        self.t_dns = StatTile('shield', 'DNS')
+        self.tiles = (self.t_ip, self.t_server, self.t_time, self.t_down, self.t_up, self.t_dns)
+        for i, t in enumerate(self.tiles):
+            t.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            tiles.addWidget(t, i // 3, i % 3)
+        for col in range(3):
+            tiles.setColumnStretch(col, 1)
+        self.tiles_box = QWidget()
+        self.tiles_box.setLayout(tiles)
+        tiles.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(self.tiles_box)
+        dl.addStretch(1)
+
+        bl.addWidget(detail, 1)
+        self.conn_stack.addWidget(body)
+        return pg
+
+    def _tabbed_page(self, top: int, title: str, bodies):
+        """A page with a title, a tab bar and one body per tab (see _TABS)."""
+        pg = _page()
+        lay = QVBoxLayout(pg)
+        lay.setContentsMargins(34, 26, 20, 0)
+        lay.setSpacing(0)
+        t = QLabel(title)
+        t.setObjectName('title')
+        lay.addWidget(t)
+        lay.addSpacing(12)
+        bar = QFrame()
+        bar.setObjectName('tabbar')
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(0, 0, 0, 0)
+        tabs = Segmented([(str(page), text, ic) for page, text, ic in _TABS[top]], kind='tab')
+        tabs.changed.connect(lambda k: self.show_page(int(k)))
+        bl.addWidget(tabs)
+        bar_row = QHBoxLayout()
+        bar_row.addWidget(bar)
+        bar_row.addSpacing(14)          # line up with the cards (room for the scrollbar)
+        lay.addLayout(bar_row)
+        lay.addSpacing(18)
+        stack = QStackedWidget()
+        for b in bodies:
+            stack.addWidget(b)
+        lay.addWidget(stack, 1)
+        self._tabsets[top] = (tabs, stack)
+        return pg
+
+    def _build_log(self):
+        pg = _page()
+        lay = QVBoxLayout(pg)
+        lay.setContentsMargins(0, 0, 14, 28)
+        c, cl = card()
+        cl.setContentsMargins(18, 16, 18, 16)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.log_combo = QComboBox()
+        self.log_combo.setObjectName('field')
+        from PySide6.QtWidgets import QListView
+        self.log_combo.setView(QListView())
+        self.log_combo.setMinimumWidth(220)
+        self.log_combo.activated.connect(lambda _i: self._show_profile(self.log_combo.currentData(),
+                                                                       page=PAGE_LOG, show=False))
+        row.addWidget(self.log_combo)
+        row.addStretch(1)
+        cp = button('Copy', 'plain', 'copy')
+        cp.clicked.connect(self._copy_log)
+        clr = button('Clear', 'plain', 'eraser')
+        clr.clicked.connect(self._clear_log)
+        row.addWidget(cp)
+        row.addWidget(clr)
+        cl.addLayout(row)
+        self.logview = QPlainTextEdit()
+        self.logview.setObjectName('log')
+        self.logview.setReadOnly(True)
+        self.logview.setMaximumBlockCount(5000)
+        self.logview.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.logview.setPlaceholderText('No log yet. Connect to see what OpenVPN is doing.')
+        cl.addWidget(self.logview, 1)
+        lay.addWidget(c, 1)
+        return pg
+
+    def _build_settings(self):
+        pg = _page()
+        outer = QVBoxLayout(pg)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        inner = QWidget()
+        inner.setObjectName('page')
+        inner.setAttribute(Qt.WA_StyledBackground, True)
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(0, 0, 14, 28)
+        il.setSpacing(16)
+        s = self.store.settings
+
+        c, cl = card('Appearance')
+        self.sw_dark = SwitchRow('Dark mode')
+        self.sw_dark.setChecked(s.get('dark', True))
+        self.sw_dark.toggled.connect(self.set_dark)
+        cl.addWidget(self.sw_dark)
+        il.addWidget(c)
+
+        c, cl = card('Behaviour')
+        self.sw_tray = SwitchRow('Keep running in the tray when the window is closed',
+                                 'VPN connections stay up and stay reachable from the tray icon.')
+        self.sw_tray.setChecked(s.get('minimize_to_tray', True))
+        self.sw_tray.toggled.connect(lambda on: self._set('minimize_to_tray', on))
+        self.sw_notify = SwitchRow('Desktop notifications', 'When a VPN connects, drops or fails.')
+        self.sw_notify.setChecked(s.get('notifications', True))
+        self.sw_notify.toggled.connect(lambda on: self._set('notifications', on))
+        self.sw_autostart = SwitchRow('Start at login', 'Starts hidden in the tray.')
+        self.sw_autostart.setChecked(autostart_enabled())
+        self.sw_autostart.toggled.connect(self._set_autostart)
+        for w in (self.sw_tray, self.sw_notify, self.sw_autostart):
+            cl.addWidget(w)
+        il.addWidget(c)
+
+        c, cl = card('Administrator password')
+        self.sw_nopass = SwitchRow('Connect without an administrator password',
+                                   'For everyone signed in at this computer. Turning it on or off asks for '
+                                   'the administrator password once. Profiles then run with scripts and '
+                                   'other risky options removed.')
+        self.sw_nopass.setChecked(helper_installed())
+        self.sw_nopass.toggled.connect(self._set_no_password)
+        cl.addWidget(self.sw_nopass)
+        il.addWidget(c)
+
+        c, cl = card('System')
+        self.sys_rows = QVBoxLayout()
+        self.sys_rows.setSpacing(8)
+        cl.addLayout(self.sys_rows)
+        il.addWidget(c)
+        il.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        return pg
+
+
+    def _scroll_page(self, title: str | None = None, subtitle: str = ''):
+        """A scrolling page, with a header unless it is a tab; returns (page, body layout)."""
+        pg = _page()
+        outer = QVBoxLayout(pg)
+        outer.setContentsMargins(0, 0, 0, 0)
+        if title:
+            outer.setContentsMargins(34, 26, 20, 0)
+            outer.setSpacing(18)
+            hdr, _, _ = _header(title, subtitle)
+            outer.addLayout(hdr)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        inner = QWidget()
+        inner.setObjectName('page')
+        inner.setAttribute(Qt.WA_StyledBackground, True)
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(0, 0, 14, 28)
+        il.setSpacing(16)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        return pg, il
+
+    def _themed_icon(self, name: str, key: str, size: int) -> QLabel:
+        lbl = QLabel()
+        lbl._themed = (name, key, size)
+        self._icon_labels.append(lbl)
+        return lbl
+
+    def _restyle_icons(self):
+        for lbl in self._icon_labels:
+            name, key, size = lbl._themed
+            lbl.setPixmap(theme.pixmap(name, T[key], size, stroke=1.8 if size > 30 else 2.0))
+
+    # ---------------------------------------------------------------- Add VPN
+    def _build_add(self):
+        pg, il = self._scroll_page()
+        row = QHBoxLayout()
+        row.setSpacing(18)
+
+        # --- import
+        c, cl = card('Import a file')
+        c.setFixedWidth(290)
+        t = QLabel('Most providers and companies hand out a .ovpn file. '
+                   'Certificates it refers to are copied in automatically.')
+        t.setObjectName('muted')
+        t.setWordWrap(True)
+        cl.addWidget(t)
+        drop = QFrame()
+        drop.setObjectName('dropzone')
+        drop.setCursor(Qt.PointingHandCursor)
+        drop.setMinimumHeight(190)
+        drop.setToolTip('Choose .ovpn or .conf files')
+        drop.mousePressEvent = lambda _e: self.import_profiles()
+        dl = QVBoxLayout(drop)
+        dl.setSpacing(6)
+        dl.addStretch(1)
+        ic = self._themed_icon('upload', 'accent', 40)
+        ic.setAlignment(Qt.AlignCenter)
+        dl.addWidget(ic)
+        dt = QLabel('Drop .ovpn files here')
+        dt.setObjectName('cardtitle')
+        dt.setAlignment(Qt.AlignCenter)
+        dl.addWidget(dt)
+        ds = QLabel('or click to choose files')
+        ds.setObjectName('muted')
+        ds.setAlignment(Qt.AlignCenter)
+        dl.addWidget(ds)
+        dl.addStretch(1)
+        cl.addWidget(drop)
+        paste = button('Paste from clipboard', 'plain', 'clipboard')
+        paste.setToolTip('Create a profile from configuration text you copied')
+        paste.clicked.connect(self.paste_config)
+        cl.addWidget(paste)
+        cl.addStretch(1)
+        row.addWidget(c, 0)
+
+        # --- manual
+        c, cl = card('Set up manually')
+        c.setToolTip('No .ovpn file? Enter the server and choose your certificates.')
+        g = QGridLayout()
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(8)
+        g.setColumnStretch(1, 1)
+
+        def add(label, widget, hint=''):
+            r = g.rowCount()
+            lbl = QLabel(label)
+            lbl.setObjectName('muted')
+            g.addWidget(lbl, r, 0)
+            g.addWidget(widget, r, 1)
+            if hint:
+                widget.setToolTip(hint)
+
+        def field(placeholder=''):
+            e = QLineEdit()
+            e.setObjectName('field')
+            e.setPlaceholderText(placeholder)
+            return e
+
+        pem = 'Certificates and keys (*.crt *.cer *.pem *.key);;All files (*)'
+        self.f_name = field('e.g. Office')
+        add('Name', self.f_name)
+        srv = QWidget()
+        sl = QHBoxLayout(srv)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        self.f_server = field('vpn.example.com')
+        self.f_port = field('1194')
+        self.f_port.setText('1194')
+        self.f_port.setFixedWidth(84)
+        self.f_port.setValidator(QIntValidator(1, 65535, self.f_port))
+        sl.addWidget(self.f_server, 1)
+        colon = QLabel('Port')
+        colon.setObjectName('muted')
+        sl.addWidget(colon)
+        sl.addWidget(self.f_port)
+        add('Server', srv, 'Host name or IP address of the OpenVPN server')
+        self.f_proto = Segmented([('udp', 'UDP'), ('tcp', 'TCP')])
+        add('Protocol', self.f_proto, 'UDP is the OpenVPN default; use TCP if your server says so')
+        self.f_ca = FileField('Choose the CA certificate', 'ca.crt (required)', pem)
+        add('CA certificate', self.f_ca, 'The certificate authority that signed the server certificate')
+        self.f_auth = SwitchRow('Sign in with username and password')
+        self.f_auth.setToolTip('You are asked for them when you connect')
+        self.f_auth.setChecked(True)
+        g.addWidget(self.f_auth, g.rowCount(), 0, 1, 2)
+        self.f_cert = FileField('Choose your client certificate', 'client.crt (optional)', pem)
+        add('Client certificate', self.f_cert)
+        self.f_key = FileField('Choose your private key', 'client.key (optional)', pem)
+        add('Private key', self.f_key)
+        self.f_tls = FileField('Choose the TLS key', 'ta.key (optional)', 'Keys (*.key *.pem);;All files (*)')
+        add('TLS key', self.f_tls, 'Extra shared key some servers use (tls-crypt or tls-auth)')
+        self.f_tls_mode = Segmented([('tls-crypt', 'tls-crypt'), ('tls-auth', 'tls-auth')])
+        self.f_tls_mode.setEnabled(False)
+        self.f_tls.changed.connect(lambda t: self.f_tls_mode.setEnabled(bool(t.strip())))
+        add('TLS key type', self.f_tls_mode, 'Use what the server config says (tls-crypt or tls-auth)')
+        cl.addLayout(g)
+
+        self.f_err = QFrame()
+        self.f_err.setObjectName('formerr')
+        el = QHBoxLayout(self.f_err)
+        el.setContentsMargins(14, 10, 14, 10)
+        self.f_err_text = QLabel()
+        self.f_err_text.setWordWrap(True)
+        self.f_err_text.setTextFormat(Qt.PlainText)
+        el.addWidget(self.f_err_text, 1)
+        self.f_err.hide()
+        cl.addWidget(self.f_err)
+
+        br = QHBoxLayout()
+        br.addStretch(1)
+        clr = button('Clear', 'plain', 'eraser')
+        clr.clicked.connect(self._clear_form)
+        mk = button('Create profile', 'primary', 'check')
+        mk.clicked.connect(self.create_profile)
+        br.addWidget(clr)
+        br.addWidget(mk)
+        cl.addSpacing(4)
+        cl.addLayout(br)
+        row.addWidget(c, 1)
+        row.setAlignment(Qt.AlignTop)
+        il.addLayout(row)
+        il.addStretch(1)
+        return pg
+
+    def _form_error(self, text: str):
+        self.f_err_text.setText(text)
+        self.f_err.setVisible(bool(text))
+
+    def _clear_form(self):
+        for e in (self.f_name, self.f_server):
+            e.clear()
+        self.f_port.setText('1194')
+        self.f_proto.set_value('udp')
+        for f in (self.f_ca, self.f_cert, self.f_key, self.f_tls):
+            f.clear()
+        self.f_tls_mode.set_value('tls-crypt')
+        self.f_auth.setChecked(True)
+        self._form_error('')
+
+    def create_profile(self):
+        try:
+            name = self.f_name.text().strip()
+            if not name:
+                raise ValueError('Give the profile a name, e.g. “Office”.')
+            if not self.f_server.text().strip():
+                raise ValueError('Enter the server address, e.g. vpn.example.com.')
+            port = self.f_port.text().strip()
+            if not port.isdigit():
+                raise ValueError('The port must be a number (usually 1194).')
+            pem = {}
+            for key, fld, what in (('ca', self.f_ca, 'CA certificate'), ('cert', self.f_cert, 'client certificate'),
+                                   ('key', self.f_key, 'private key'), ('tls_key', self.f_tls, 'TLS key')):
+                pem[key] = read_pem(fld.path(), what) if fld.path() else ''
+            text = build_config(self.f_server.text(), int(port), self.f_proto.value(),
+                                password_auth=self.f_auth.isChecked(), tls_mode=self.f_tls_mode.value(), **pem)
+            prof = self.store.create(name, text)
+        except (OSError, ValueError) as e:
+            self._form_error(str(e))
+            return
+        self._clear_form()
+        self._ensure_connection(prof.id)
+        self._refresh_list()
+        self._show_profile(prof.id)
+        self.toast.show_text(f'Created “{prof.name}”', 'ok')
+
+    def paste_config(self):
+        text = QApplication.clipboard().text()
+        if not text.strip():
+            self.toast.show_text('The clipboard is empty', 'error')
+            return
+        if len(text) > 1024 * 1024 or not config_has_directive(text, 'client', 'remote', 'tls-client', 'pull'):
+            self.toast.show_text('The clipboard does not contain an OpenVPN configuration', 'error')
+            return
+        try:
+            prof = self.store.create('Pasted profile', text)
+        except (OSError, ValueError) as e:
+            self.toast.show_text(f'Could not create the profile: {e}', 'error')
+            return
+        self._ensure_connection(prof.id)
+        self._refresh_list()
+        self._show_profile(prof.id)
+        refs = referenced_files(text)
+        if refs:
+            MessageDialog(self, 'Profile created', 'Some files need to be added',
+                          'The pasted configuration refers to files that were not part of the text:\n  '
+                          + '\n  '.join(refs)
+                          + '\n\nUse “Edit config” to paste them in as <ca>…</ca> style blocks, or import '
+                            'the .ovpn file together with its files instead.',
+                          icon_name='alert', icon_key='warn').exec()
+        else:
+            self.toast.show_text(f'Created “{prof.name}”. Rename it under Settings.', 'ok')
+
+    # ---------------------------------------------------------------- About
+    def _build_about(self):
+        pg, il = self._scroll_page()
+
+        c, cl = card()
+        h = QHBoxLayout()
+        h.setSpacing(18)
+        logo = QLabel()
+        logo.setPixmap(theme.app_icon().pixmap(72, 72))
+        h.addWidget(logo, 0, Qt.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        t = QLabel(APP_NAME)
+        t.setObjectName('hero')
+        col.addWidget(t)
+        v = QLabel(f'{APP_TAGLINE} · Version {__version__}')
+        v.setObjectName('muted')
+        col.addWidget(v)
+        col.addSpacing(6)
+        d = QLabel('A free and open-source graphical client for OpenVPN on Linux. '
+                   'Licensed under the GNU General Public License v3.0 or later.')
+        d.setWordWrap(True)
+        col.addWidget(d)
+        h.addLayout(col, 1)
+        cl.addLayout(h)
+        il.addWidget(c)
+
+        c, cl = card('Contact')
+        t = QLabel('Questions, bug reports or ideas? Get in touch.')
+        t.setObjectName('muted')
+        cl.addWidget(t)
+        r = QHBoxLayout()
+        r.setSpacing(10)
+        r.addWidget(self._themed_icon('mail', 'accent', 20))
+        mail = QLabel(CONTACT_EMAIL)
+        mail.setObjectName('cardtitle')
+        mail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        r.addWidget(mail)
+        r.addStretch(1)
+        cp = button('Copy', 'plain', 'copy')
+        cp.clicked.connect(lambda: self._copy_text(CONTACT_EMAIL, 'Email address'))
+        wr = button('Write an email', 'ghost', 'mail')
+        wr.clicked.connect(lambda: QDesktopServices.openUrl(QUrl('mailto:' + CONTACT_EMAIL)))
+        r.addWidget(cp)
+        r.addWidget(wr)
+        cl.addLayout(r)
+        il.addWidget(c)
+
+        c, cl = card('Support the project')
+        t = QLabel(f'{APP_NAME} is free, with no ads and no tracking. If it is useful to you, '
+                   'a donation helps keep it maintained. Thank you!')
+        t.setObjectName('muted')
+        t.setWordWrap(True)
+        cl.addWidget(t)
+        r = QHBoxLayout()
+        r.setSpacing(12)
+        pp = button('Donate with PayPal', 'primary', 'heart')
+        pp.setToolTip(DONATE_PAYPAL)
+        pp.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(DONATE_PAYPAL)))
+        r.addWidget(pp)
+        link = QLabel(DONATE_PAYPAL.split('://', 1)[1])
+        link.setObjectName('muted')
+        link.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        r.addWidget(link)
+        r.addStretch(1)
+        cl.addLayout(r)
+        for label, addr in DONATE_CRYPTO:
+            cl.addSpacing(4)
+            cap = QLabel(label.upper())
+            cap.setObjectName('cap')
+            cl.addWidget(cap)
+            r = QHBoxLayout()
+            r.setSpacing(10)
+            a = QLabel(addr)
+            a.setObjectName('mono')
+            a.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            r.addWidget(a, 1)
+            b = button('Copy', 'plain', 'copy')
+            b.clicked.connect(lambda _=False, addr=addr, label=label: self._copy_text(addr, f'{label} address'))
+            r.addWidget(b)
+            cl.addLayout(r)
+        il.addWidget(c)
+
+        il.addStretch(1)
+        return pg
+
+    # ---------------------------------------------------------------- Licenses
+    def _build_licenses(self):
+        pg, il = self._scroll_page()
+        try:
+            import PySide6
+            pyside = PySide6.__version__
+        except (ImportError, AttributeError):
+            pyside = ''
+        from PySide6.QtCore import qVersion
+        items = (
+            (APP_NAME, __version__, 'GPL-3.0-or-later', 'GPL-3.0.txt',
+             'This application. You may use, study, share and change it under the terms of the '
+             'GNU General Public License, version 3 or later.', None),
+            ('Qt and Qt for Python (PySide6)', f'Qt {qVersion()}' + (f' · PySide6 {pyside}' if pyside else ''),
+             'LGPL-3.0', 'LGPL-3.0.txt',
+             'The user interface toolkit. © The Qt Company Ltd. and other contributors. '
+             'Used as a separate, replaceable library under the GNU Lesser General Public License v3.',
+             'https://www.qt.io/licensing/open-source-lgpl-obligations'),
+            ('Lucide icons', '', 'ISC', 'Lucide-ISC.txt',
+             'The line icons are adapted from Lucide. © Lucide Contributors; '
+             'portions © Cole Bemis (Feather, MIT).', 'https://lucide.dev'),
+            ('OpenVPN', '', 'GPL-2.0', None,
+             'Not included. The openvpn program installed on your system creates the tunnel; this app '
+             'controls it. OpenVPN is a registered trademark of OpenVPN Inc. This project is not '
+             'affiliated with OpenVPN Inc.', 'https://openvpn.net/community/'),
+        )
+        for name, version, lic, fname, text, url in items:
+            c, cl = card()
+            top = QHBoxLayout()
+            top.setSpacing(10)
+            n = QLabel(name)
+            n.setObjectName('cardtitle')
+            top.addWidget(n)
+            badge = QLabel(lic)
+            badge.setObjectName('licbadge')
+            top.addWidget(badge, 0, Qt.AlignVCenter)
+            top.addStretch(1)
+            if version:
+                v = QLabel(version)
+                v.setObjectName('muted')
+                top.addWidget(v)
+            cl.addLayout(top)
+            d = QLabel(text)
+            d.setObjectName('muted')
+            d.setWordWrap(True)
+            cl.addWidget(d)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            if fname:
+                b = button('View licence', 'plain', 'file_text')
+                b.clicked.connect(lambda _=False, f=fname, t=f'{name} – {lic}': self._show_license(t, f))
+                row.addWidget(b)
+            if url:
+                w = button('Website', 'plain', 'link')
+                w.setToolTip(url)
+                w.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+                row.addWidget(w)
+            row.addStretch(1)
+            cl.addLayout(row)
+            il.addWidget(c)
+        il.addStretch(1)
+        return pg
+
+    def _show_license(self, title: str, fname: str):
+        try:
+            text = (LICENSE_DIR / fname).read_text()
+        except OSError as e:
+            self.toast.show_text(f'Licence text not found: {e.strerror}', 'error')
+            return
+        LicenseDialog(title, text, self).exec()
+
+    def _copy_text(self, text: str, what: str):
+        QApplication.clipboard().setText(text)
+        self.toast.show_text(f'{what} copied', 'ok')
+
+    def _fill_system_rows(self):
+        while self.sys_rows.count():
+            it = self.sys_rows.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+        ovpn, pk, dns = find_openvpn(), find_pkexec(), find_dns_script()
+        rows = [
+            (bool(ovpn), 'OpenVPN', ovpn or 'not installed – sudo apt install openvpn'),
+            (bool(pk), 'polkit (pkexec)', pk or 'not found – needed to start OpenVPN as root'),
+            (bool(dns), 'DNS helper', dns or 'none – pushed DNS servers are not applied'),
+        ]
+        for ok, name, value in rows:
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(10)
+            ic = QLabel()
+            ic.setPixmap(theme.pixmap('check' if ok else 'alert', T['ok'] if ok else T['warn'], 16))
+            n = QLabel(name)
+            n.setMinimumWidth(130)
+            v = QLabel(value)
+            v.setObjectName('muted')
+            v.setTextFormat(Qt.PlainText)
+            v.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            v.setWordWrap(True)
+            h.addWidget(ic)
+            h.addWidget(n)
+            h.addWidget(v, 1)
+            self.sys_rows.addWidget(w)
+
+    # ================================================================ tray
+    def _build_tray(self):
+        if self.tray:
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            # At login the panel may start after us: keep trying for a while.
+            if self._tray_tries < 30:
+                self._tray_tries += 1
+                QTimer.singleShot(1000, self._build_tray)
+            elif not self.isVisible():
+                self.show_window()     # never leave the app invisible
+            return
+        self.tray = QSystemTrayIcon(theme.app_icon(), self)
+        self.tray_menu = QMenu()
+        self.tray_menu.aboutToShow.connect(self._fill_tray_menu)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._tray_activated)
+        self._update_tray()
+        self.tray.show()
+
+    @property
+    def tray_pending(self) -> bool:
+        return self.tray is None and self._tray_tries < 30
+
+    def _fill_tray_menu(self):
+        if not self.tray:
+            return
+        m = self.tray_menu
+        for sub in m.findChildren(QMenu, options=Qt.FindDirectChildrenOnly):
+            sub.deleteLater()
+        m.clear()
+        for prof in self.store.profiles:
+            conn = self.connections.get(prof.id)
+            if conn is None:
+                continue
+            dot = theme.state_colour(conn.state)
+            sub = m.addMenu(theme.app_icon(dot), f'{prof.name} – {STATE_LABELS[conn.state]}')
+            if conn.state == DISCONNECTED:
+                sub.addAction(theme.icon('power', T['ok'], 16), 'Connect',
+                              lambda pid=prof.id: self.connect_profile(pid))
+            else:
+                sub.addAction(theme.icon('power', T['danger'], 16), 'Disconnect',
+                              lambda pid=prof.id: self.connections[pid].disconnect_vpn())
+            sub.addAction('Show', lambda pid=prof.id: self._show_profile(pid))
+        if self.store.profiles:
+            m.addSeparator()
+        m.addAction(theme.icon('upload', T['text'], 16), 'Import profile…',
+                    lambda: (self.show_window(), self.import_profiles()))
+        if self.isVisible() and not self.isMinimized():
+            m.addAction('Hide window', self.hide)
+        else:
+            m.addAction('Show window', self.show_window)
+        m.addSeparator()
+        m.addAction('Quit', self.quit)
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            self._toggle_window()
+
+    def _toggle_window(self):
+        if self.isVisible() and not self.isMinimized() and self.isActiveWindow():
+            self.hide()
+        else:
+            self.show_window()
+
+    def show_window(self):
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.tray and not self.tray_menu.isVisible():
+            self._fill_tray_menu()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self.tray and not self.tray_menu.isVisible():
+            self._fill_tray_menu()
+
+    def _aggregate(self):
+        states = [c.state for c in self.connections.values()]
+        if CONNECTED in states:
+            return CONNECTED
+        if any(s != DISCONNECTED for s in states):
+            return CONNECTING
+        return DISCONNECTED
+
+    def _update_tray(self):
+        agg = self._aggregate()
+        live = [c for c in self.connections.values() if c.state != DISCONNECTED]
+        # sidebar status
+        self.side_dot.set_colour(theme.state_colour(agg))
+        if not live:
+            self.side_status.setText('Not connected')
+            self.side_ip.setText('')
+        else:
+            c = next((c for c in live if c.state == CONNECTED), live[0])
+            more = f' (+{len(live) - 1})' if len(live) > 1 else ''
+            self.side_status.setText(f'{STATE_LABELS[c.state]} · {c.profile.name}{more}')
+            self.side_ip.setText(c.local_ip if c.state == CONNECTED else '')
+        if not self.tray:
+            return
+        self.tray.setIcon(theme.app_icon(theme.state_colour(agg) if agg != DISCONNECTED else None))
+        lines = [APP_NAME]
+        for c in live:
+            extra = f' – {c.local_ip}' if c.state == CONNECTED and c.local_ip else ''
+            lines.append(f'{c.profile.name}: {STATE_LABELS[c.state]}{extra}')
+        if len(lines) == 1:
+            lines.append('Not connected')
+        self.tray.setToolTip('\n'.join(lines))
+        if not self.tray_menu.isVisible():
+            self._fill_tray_menu()
+
+    # ================================================================ pages
+    def show_page(self, i: int):
+        self._page = i
+        top, tab = _ROUTES[i]
+        self.pages.setCurrentIndex(top)
+        if tab is not None:
+            self._last_tab[top] = i
+            tabs, stack = self._tabsets[top]
+            stack.setCurrentIndex(tab)
+            tabs.set_value(str(i))
+        for j, b in enumerate(self.nav):
+            b.setObjectName('navon' if top == j else 'nav')
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self._nav_icons()
+        if i == PAGE_LOG:
+            self._sync_log_combo()
+            self.logview.moveCursor(QTextCursor.End)
+        elif i == PAGE_SETTINGS:
+            self._fill_system_rows()
+            self.sw_autostart.setChecked(autostart_enabled())
+            if self.sw_nopass.isEnabled():          # not while a change is running
+                self.sw_nopass.setChecked(helper_installed())
+
+    def _nav_icons(self):
+        for b in self.nav:
+            on = b.objectName() == 'navon'
+            b.setIcon(theme.icon(b._nav_icon, T['accent_text'] if on else T['text'], 18))
+
+    def _set(self, key, value):
+        self.store.settings[key] = value
+        self.store.save()
+
+    def set_dark(self, on: bool):
+        self._set('dark', on)
+        theme.set_dark(on)
+        self.restyle()
+
+    def restyle(self):
+        app = QApplication.instance()
+        theme.apply_palette(app)
+        app.setStyleSheet(theme.qss())
+        self._nav_icons()
+        for b in self.findChildren(QPushButton):
+            restyle_button(b)
+        for t in self.tiles:
+            t.restyle()
+        self.empty_icon.setPixmap(theme.pixmap('shield', T['accent'], 72, stroke=1.6))
+        self._restyle_icons()
+        self._refresh_rows()
+        self._update_details()
+        self._update_tray()
+        for tabs, _ in self._tabsets.values():
+            tabs.restyle()
+        if self._page == PAGE_SETTINGS:
+            self._fill_system_rows()
+        self.orb.update()
+        if self.toast.isVisible():
+            self.toast.restyle()
+
+    def _set_autostart(self, on: bool):
+        try:
+            set_autostart(on)
+        except OSError as e:
+            self.toast.show_text(f'Could not change autostart: {e}', 'error')
+            self.sw_autostart.setChecked(autostart_enabled())
+            return
+        self.toast.show_text('Starts at login' if on else 'Will not start at login', 'ok')
+
+    def _set_no_password(self, on: bool):
+        if on == helper_installed():
+            return
+        pk = find_pkexec()
+        if not pk:
+            self.toast.show_text('pkexec (polkit) is not installed', 'error')
+            self.sw_nopass.setChecked(helper_installed())
+            return
+        self.sw_nopass.setEnabled(False)
+        proc = QProcess(self)            # direct child, so polkit can authenticate us
+        proc.setProgram(pk)
+        proc.setArguments(['/bin/sh', str(helper_setup_script()), 'install' if on else 'uninstall'])
+        proc.finished.connect(lambda code, _status: self._helper_done(on, code, proc))
+        proc.errorOccurred.connect(lambda _e: self._helper_done(on, -1, proc))
+        proc.start()
+
+    def _helper_done(self, on: bool, code: int, proc):
+        if proc.property('done'):          # finished and errorOccurred can both fire
+            return
+        proc.setProperty('done', True)
+        proc.deleteLater()
+        self.sw_nopass.setEnabled(True)
+        ok = helper_installed() == on
+        self.sw_nopass.setChecked(helper_installed())
+        self._fill_system_rows()
+        if ok:
+            self.toast.show_text('VPNs connect without a password now' if on else
+                                 'VPNs ask for the administrator password again', 'ok')
+        elif code == 126:
+            self.toast.show_text('Cancelled', 'info')
+        else:
+            self.toast.show_text('Could not change the setting (not authorised?)', 'error')
+
+    def _check_environment(self):
+        problems = []
+        if not find_openvpn():
+            problems.append('OpenVPN is not installed. Install it with:  sudo apt install openvpn')
+        if not find_pkexec():
+            problems.append('pkexec (polkit) was not found. It is needed to start OpenVPN as root.')
+        self.env_text.setText('\n'.join(problems))
+        self.env_bar.setVisible(bool(problems))
+
+    # ================================================================ profiles
+    def _ensure_connection(self, pid) -> Connection:
+        if pid in self.connections:
+            return self.connections[pid]
+        conn = Connection(self.store.get(pid), self)
+        Q = Qt.QueuedConnection
+        conn.stateChanged.connect(lambda s, d, pid=pid: self._on_state(pid, s, d))
+        conn.logLine.connect(lambda line, pid=pid: self._on_log(pid, line))
+        conn.bytesChanged.connect(lambda *_, pid=pid: pid == self.current_pid() and self._update_details())
+        conn.passwordRequested.connect(lambda req, pid=pid: self._on_password(pid, req), Q)
+        conn.authFailed.connect(lambda kind, pid=pid: self._auth_retry.__setitem__(pid, True))
+        conn.confirmRequested.connect(lambda n, msg, pid=pid: self._on_confirm(pid, n, msg), Q)
+        conn.inputRequested.connect(lambda n, msg, pid=pid: self._on_input(pid, n, msg), Q)
+        conn.challengeRequested.connect(lambda e, t, pid=pid: self._on_challenge(pid, e, t), Q)
+        conn.openUrlRequested.connect(lambda url, pid=pid: self._on_open_url(pid, url), Q)
+        conn.errorOccurred.connect(lambda msg, pid=pid: self._on_error(pid, msg), Q)
+        self.connections[pid] = conn
+        return conn
+
+    def current_pid(self) -> str | None:
+        it = self.list.currentItem()
+        return it.data(Qt.UserRole) if it else None
+
+    def _refresh_list(self):
+        current = self.current_pid()
+        self.list.blockSignals(True)
+        self.list.clear()
+        self._rows: dict[str, ProfileRow] = {}
+        for prof in self.store.profiles:
+            it = QListWidgetItem()
+            it.setData(Qt.UserRole, prof.id)
+            row = ProfileRow(prof.name)
+            it.setSizeHint(QSize(0, 56))
+            self.list.addItem(it)
+            self.list.setItemWidget(it, row)
+            self._rows[prof.id] = row
+            if prof.id == current:
+                self.list.setCurrentItem(it)
+        self.list.blockSignals(False)
+        has = bool(self.store.profiles)
+        self.conn_stack.setCurrentIndex(1 if has else 0)
+        if has and self.list.currentRow() < 0:
+            self.list.setCurrentRow(0)
+        self._refresh_rows()
+        self._on_selection()
+        self._sync_log_combo()
+        self._update_tray()
+
+    def _refresh_rows(self):
+        for pid, row in getattr(self, '_rows', {}).items():
+            conn = self.connections.get(pid)
+            if not conn:
+                continue
+            text = STATE_LABELS[conn.state]
+            if conn.state == CONNECTED and conn.local_ip:
+                text += f' · {conn.local_ip}'
+            row.set_state(conn.state, text)
+
+    def _sync_log_combo(self):
+        self.log_combo.blockSignals(True)
+        self.log_combo.clear()
+        for prof in self.store.profiles:
+            self.log_combo.addItem(prof.name, prof.id)
+        i = self.log_combo.findData(self.current_pid())
+        self.log_combo.setCurrentIndex(max(0, i))
+        self.log_combo.setEnabled(bool(self.store.profiles))
+        self.log_combo.blockSignals(False)
+
+    def _show_profile(self, pid, page=PAGE_CONNECTIONS, show=True):
+        if not pid:
+            return
+        if show:
+            self.show_window()
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.UserRole) == pid:
+                self.list.setCurrentRow(i)
+        self.show_page(page)
+
+    def _on_selection(self):
+        pid = self.current_pid()
+        self.logview.clear()
+        if pid:
+            conn = self.connections[pid]
+            self.logview.setPlainText('\n'.join(conn.log))
+            self.logview.moveCursor(QTextCursor.End)
+            i = self.log_combo.findData(pid)
+            if i >= 0:
+                self.log_combo.setCurrentIndex(i)
+        self._update_details()
+
+    def _update_details(self):
+        pid = self.current_pid()
+        if not pid:
+            return
+        c = self.connections[pid]
+        colour = theme.state_colour(c.state)
+        self.orb.set_state(c.state)
+        if self.prof_name.full_text() != c.profile.name:
+            self.prof_name.setText(c.profile.name)
+        self.state_text.setText(STATE_LABELS[c.state])
+        self.state_text.setStyleSheet(f'color:{colour};')
+        detail = c.detail if c.detail and c.detail != STATE_LABELS[c.state] else ''
+        if c.state == DISCONNECTED and pid in self._errors:
+            detail = ''
+        self.detail_text.setText(detail)
+        self.detail_text.setVisible(bool(detail))
+        err = self._errors.get(pid) if c.state == DISCONNECTED else None
+        self.err_text.setText(err or '')
+        self.err_bar.setVisible(bool(err))
+
+        live = c.state != DISCONNECTED
+        self.tiles_box.setVisible(live)
+        both = '\n'.join(x for x in (c.local_ip, c.local_ipv6) if x)
+        self.t_ip.set((c.local_ip or c.local_ipv6) if live else '', tooltip=both if live else '')
+        if live and c.remote_ip:
+            host = f'[{c.remote_ip}]' if ':' in c.remote_ip else c.remote_ip
+            self.t_server.set(f'{host}:{c.remote_port}' if c.remote_port else host)
+        else:
+            self.t_server.set('')
+        self.t_time.set(format_duration(time.time() - c.connected_since)
+                        if c.state == CONNECTED and c.connected_since else '')
+        self.t_down.set(format_bytes(c.bytes_in) if live else '')
+        self.t_up.set(format_bytes(c.bytes_out) if live else '')
+        if not c.profile.apply_dns:
+            self.t_dns.set('System')
+        else:
+            self.t_dns.set('VPN' if find_dns_script() else 'System')
+
+        kind, text, enabled = {
+            DISCONNECTED: ('connect', 'Connect', True),
+            STARTING: ('busy', 'Cancel', True),
+            DISCONNECTING: ('busy', 'Disconnecting…', False),
+        }.get(c.state, ('disconnect', 'Disconnect', True))
+        if self.btn.objectName() != kind:
+            self.btn.setObjectName(kind)
+            self.btn.style().unpolish(self.btn)
+            self.btn.style().polish(self.btn)
+        self.btn.setText(text)
+        self.btn.setEnabled(enabled)
+        self.btn.setIcon(theme.icon('power', '#ffffff' if kind != 'busy' else T['text'], 20))
+        self.btn.setIconSize(QSize(20, 20))
+
+    # ================================================================ connection events
+    def _on_state(self, pid, state, detail):
+        conn = self.connections.get(pid)
+        if not conn:
+            return
+        if state != DISCONNECTED:
+            self._errors.pop(pid, None)
+        self._refresh_rows()
+        self._update_tray()
+        if pid == self.current_pid():
+            self._update_details()
+        if state == CONNECTED:
+            self._auth_retry.pop(pid, None)
+            first = pid not in self._was_up
+            self._was_up.add(pid)
+            if first and not conn.replaying:
+                self._notify(f'{conn.profile.name} connected',
+                             f'VPN address: {conn.local_ip}' if conn.local_ip else 'Connected')
+                if self.isVisible():
+                    self.toast.show_text(f'Connected to {conn.profile.name}', 'ok')
+        elif state == DISCONNECTED:
+            self._close_dialogs(pid)
+            was_up = pid in self._was_up
+            self._was_up.discard(pid)
+            # Errors are reported by _on_error; only announce drops of live tunnels.
+            if was_up and not self._quitting and not conn.last_error:
+                self._notify(f'{conn.profile.name} disconnected', detail)
+
+    def _on_log(self, pid, line):
+        if pid == self.current_pid():
+            sb = self.logview.verticalScrollBar()
+            at_bottom = sb.value() >= sb.maximum() - 4
+            self.logview.appendPlainText(line)
+            if at_bottom:
+                sb.setValue(sb.maximum())
+
+    def _on_error(self, pid, message):
+        if self._quitting:
+            return
+        conn = self.connections.get(pid)
+        if not conn:
+            return
+        self._errors[pid] = message
+        if pid == self.current_pid():
+            self._update_details()
+        if self.isVisible() and self.isActiveWindow():
+            self.toast.show_text(f'{conn.profile.name}: connection failed', 'error')
+        else:
+            self._notify(f'{conn.profile.name}: connection failed', message, warn=True)
+
+    def _notify(self, title, message, warn=False):
+        if self.tray and self.store.settings.get('notifications', True):
+            icon = QSystemTrayIcon.Warning if warn else QSystemTrayIcon.Information
+            self.tray.showMessage(title, message, icon, 4000)
+
+    # --- prompts (run from queued signals, never inside the socket handler)
+    def _dialog_parent(self):
+        return self if self.isVisible() else None
+
+    def _track(self, pid, dlg):
+        self._dialogs.setdefault(pid, []).append(dlg)
+
+    def _untrack(self, pid, dlg):
+        lst = self._dialogs.get(pid, [])
+        if dlg in lst:
+            lst.remove(dlg)
+
+    def _close_dialogs(self, pid):
+        for dlg in list(self._dialogs.get(pid, [])):
+            dlg.reject()
+
+    def _run_prompt(self, pid, dlg) -> bool | None:
+        """exec() a prompt for a connection; None if the session ended meanwhile."""
+        conn = self.connections.get(pid)
+        if not conn or not conn.busy:
+            return None
+        session = conn.session
+        self._track(pid, dlg)
+        try:
+            QTimer.singleShot(0, lambda: (dlg.raise_(), dlg.activateWindow()))
+            ok = dlg.exec() == 1
+        finally:
+            self._untrack(pid, dlg)
+        conn = self.connections.get(pid)
+        if not conn or conn.session != session or not conn.busy:
+            return None
+        return ok
+
+    def _on_password(self, pid, req):
+        conn = self.connections.get(pid)
+        if not conn or not conn.busy:
+            return
+        for d in list(self._dialogs.get(pid, [])):
+            if isinstance(d, CredentialsDialog):
+                d.superseded = True
+                d.reject()
+        retry = self._auth_retry.pop(pid, False)
+        dlg = CredentialsDialog(conn.profile, req, retry=retry, parent=self._dialog_parent())
+        res = self._run_prompt(pid, dlg)
+        if res is None or dlg.superseded:
+            return
+        if res:
+            user, pw, resp = dlg.values()
+            if req.need_username and req.crv1_state is None and req.kind == 'Auth':
+                prof = conn.profile
+                prof.remember_username = dlg.remember.isChecked()
+                prof.username = user if prof.remember_username else ''
+                self.store.save()
+            conn.send_credentials(req, user, pw, resp)
+        else:
+            conn.cancel_credentials()
+
+    def _on_confirm(self, pid, name, message):
+        conn = self.connections.get(pid)
+        if not conn:
+            return
+        dlg = MessageDialog(self._dialog_parent(), conn.profile.name, message, icon_name='key',
+                            buttons=(('Cancel', 'plain', False), ('OK', 'primary', True)))
+        res = self._run_prompt(pid, dlg)
+        if res is None:
+            return
+        conn.answer_confirm(name, bool(res) and dlg.choice == 'OK')
+
+    def _on_input(self, pid, name, message):
+        conn = self.connections.get(pid)
+        if not conn:
+            return
+        dlg = TextPromptDialog(conn.profile.name, message, parent=self._dialog_parent())
+        res = self._run_prompt(pid, dlg)
+        if res is None:
+            return
+        conn.answer_input(name, dlg.value() if res else None)
+
+    def _on_challenge(self, pid, echo, text):
+        conn = self.connections.get(pid)
+        if not conn:
+            return
+        dlg = TextPromptDialog(conn.profile.name, text, echo=echo, parent=self._dialog_parent())
+        res = self._run_prompt(pid, dlg)
+        if res is None:
+            return
+        if res:
+            conn.answer_challenge(dlg.value())
+        else:
+            conn.disconnect_vpn()
+
+    def _on_open_url(self, pid, url):
+        q = QUrl(url)
+        if q.scheme() not in ('https', 'http'):
+            self._on_log(pid, f'[gui] Refusing to open non-web URL: {url}')
+            return
+        conn = self.connections[pid]
+        self._notify(conn.profile.name, 'Complete the sign-in in your web browser.')
+        if self.isVisible():
+            self.toast.show_text('Complete the sign-in in your web browser', 'info', 6000)
+        QDesktopServices.openUrl(q)
+
+    # ================================================================ actions
+    def toggle_current(self):
+        pid = self.current_pid()
+        if not pid:
+            return
+        conn = self.connections[pid]
+        if conn.state == DISCONNECTED:
+            self.connect_profile(pid)
+        elif conn.state != DISCONNECTING:
+            conn.disconnect_vpn()
+
+    def connect_profile(self, pid):
+        conn = self.connections[pid]
+        if conn.state != DISCONNECTED:
+            return
+        self._errors.pop(pid, None)
+        if pid == self.current_pid():
+            self.logview.clear()
+        conn.log.clear()
+        self._auth_retry.pop(pid, None)
+        conn.connect_vpn()
+
+    def import_profiles(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, 'Import OpenVPN configuration', os.path.expanduser('~'),
+            'OpenVPN configs (*.ovpn *.conf);;All files (*)')
+        self.import_files(files)
+
+    def import_files(self, files):
+        last = None
+        own = profiles_dir().resolve()
+        failed, warned = [], []
+        imported = 0
+        for f in files:
+            path = Path(f).expanduser().resolve()
+            if own in path.parents:
+                existing = next((p for p in self.store.profiles
+                                 if Path(p.config).resolve() == path), None)
+                if existing:
+                    last = existing.id
+                continue
+            try:
+                prof, warnings = self.store.import_file(f)
+            except (OSError, ValueError) as e:
+                failed.append(f'{Path(f).name}: {e}')
+                continue
+            self._ensure_connection(prof.id)
+            imported += 1
+            last = prof.id
+            if warnings:
+                warned.append(f'{prof.name}:\n  ' + '\n  '.join(warnings))
+        if last:
+            self._refresh_list()
+            self._show_profile(last)
+            if imported and not failed and not warned:
+                self.toast.show_text(f'Imported {imported} profile{"s" if imported != 1 else ""}', 'ok')
+        if failed:
+            MessageDialog(self, 'Import failed', 'Some files could not be imported',
+                          '\n\n'.join(failed), icon_name='alert', icon_key='danger').exec()
+        if warned:
+            MessageDialog(self, 'Imported with warnings', 'Imported, but some files are missing',
+                          '\n\n'.join(warned) + '\n\nYou can fix this with “Edit config”.',
+                          icon_name='alert', icon_key='warn').exec()
+
+    def edit_profile(self):
+        pid = self.current_pid()
+        if not pid:
+            return
+        prof = self.store.get(pid)
+        dlg = ProfileSettingsDialog(prof, find_dns_script() is not None, self)
+        if dlg.exec():
+            name = dlg.name.text().strip()
+            if name and name != prof.name:
+                self.store.rename(pid, name)
+            prof.remember_username = dlg.remember.isChecked()
+            prof.username = dlg.username.text().strip() if prof.remember_username else ''
+            if dlg.dns.isEnabled():
+                prof.apply_dns = dlg.dns.isChecked()
+            self.store.save()
+            self._refresh_list()
+
+    def open_config(self):
+        pid = self.current_pid()
+        if not pid:
+            return
+        path = self.store.get(pid).config
+        if not _open_in_text_editor(path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
+
+    def remove_profile(self):
+        pid = self.current_pid()
+        if not pid:
+            return
+        conn = self.connections[pid]
+        if conn.state != DISCONNECTED:
+            self.toast.show_text('Disconnect this profile before removing it', 'error')
+            return
+        if not ask(self, 'Remove profile', f'Remove “{conn.profile.name}”?',
+                   'The profile and the certificate files imported with it are deleted.',
+                   yes='Remove', danger=True):
+            return
+        conn = self.connections.get(pid)
+        if conn is None or conn.state != DISCONNECTED:
+            self.toast.show_text('Disconnect this profile before removing it', 'error')
+            return
+        self._close_dialogs(pid)
+        self._was_up.discard(pid)
+        self._auth_retry.pop(pid, None)
+        self._dialogs.pop(pid, None)
+        self.store.remove(pid)
+        conn.deleteLater()
+        del self.connections[pid]
+        self._errors.pop(pid, None)
+        self._refresh_list()
+        self.toast.show_text('Profile removed', 'info')
+
+    def _list_menu(self, pos):
+        item = self.list.itemAt(pos)
+        m = QMenu(self)
+        if item:
+            self.list.setCurrentItem(item)
+            pid = item.data(Qt.UserRole)
+            conn = self.connections[pid]
+            if conn.state == DISCONNECTED:
+                m.addAction(theme.icon('power', T['ok'], 16), 'Connect', lambda: self.connect_profile(pid))
+            else:
+                m.addAction(theme.icon('power', T['danger'], 16), 'Disconnect', conn.disconnect_vpn)
+            m.addSeparator()
+            m.addAction(theme.icon('sliders', T['text'], 16), 'Profile settings…', self.edit_profile)
+            m.addAction(theme.icon('edit', T['text'], 16), 'Edit config', self.open_config)
+            m.addAction(theme.icon('log', T['text'], 16), 'Show log', lambda: self.show_page(PAGE_LOG))
+            a = m.addAction(theme.icon('trash', T['danger'], 16), 'Remove', self.remove_profile)
+            a.setEnabled(conn.state == DISCONNECTED)
+            m.addSeparator()
+        m.addAction(theme.icon('upload', T['text'], 16), 'Import profile…', self.import_profiles)
+        m.exec(self.list.viewport().mapToGlobal(pos))
+
+    def _copy_log(self):
+        QApplication.clipboard().setText(self.logview.toPlainText())
+        self.toast.show_text('Log copied to the clipboard', 'ok')
+
+    def _clear_log(self):
+        pid = self.current_pid()
+        if pid:
+            self.connections[pid].log.clear()
+        self.logview.clear()
+
+    # ================================================================ drag & drop
+    def dragEnterEvent(self, e):
+        if any(u.isLocalFile() for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        files = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if files:
+            self.show_page(PAGE_CONNECTIONS)
+            self.import_files(files)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.toast.isVisible():
+            self.toast.restyle()
+
+    # ================================================================ lifecycle
+    def closeEvent(self, ev):
+        if not ev.spontaneous() and not self._quitting:
+            # Programmatic close (QApplication.quit, session logout): never block
+            # on a dialog; leave tunnels running so they can be re-attached.
+            self._quitting = True
+            for c in self.connections.values():
+                c.shutdown_detach()
+            ev.accept()
+            return
+        if not self._quitting and self.tray and self.store.settings.get('minimize_to_tray', True):
+            ev.ignore()
+            self.hide()
+            if not self.store.settings.get('tray_hint_shown'):
+                self._set('tray_hint_shown', True)
+                self._notify(APP_NAME, 'Still running in the system tray.')
+            return
+        if not self._quitting:
+            ev.ignore()
+            self.quit()
+            return
+        ev.accept()
+
+    def quit(self):
+        active = [c for c in self.connections.values() if c.state != DISCONNECTED]
+        if active:
+            names = ', '.join(c.profile.name for c in active)
+            dlg = MessageDialog(
+                self._dialog_parent(), APP_NAME, f'Still connected: {names}',
+                'Disconnect before quitting?\n\nIf you keep the VPN running it stays up and is picked '
+                'up again the next time you open the app. While the app is closed the VPN cannot ask '
+                'for your password again, so it stops if the server wants you to sign in again.',
+                icon_name='power', icon_key='warn',
+                buttons=(('Cancel', 'plain', False), ('Keep running', 'ghost', False),
+                         ('Disconnect & quit', 'primary', True)))
+            if dlg.exec() != 1 or dlg.choice == 'Cancel':
+                return
+            if dlg.choice == 'Disconnect & quit':
+                self._quitting = True
+                for c in active:
+                    c.disconnect_vpn()
+                self._wait_then_exit(active, deadline=time.monotonic() + 12)
+                return
+        self._quitting = True
+        for c in self.connections.values():
+            c.shutdown_detach()
+        if self.tray:
+            self.tray.hide()
+        QApplication.quit()
+
+    def _wait_then_exit(self, conns, deadline):
+        if all(c.state == DISCONNECTED for c in conns) or time.monotonic() > deadline:
+            for c in self.connections.values():
+                c.shutdown_detach()
+            if self.tray:
+                self.tray.hide()
+            QApplication.quit()
+            return
+        QTimer.singleShot(200, lambda: self._wait_then_exit(conns, deadline))
+
+
+# ==================================================================== helpers
+def _autostart_file() -> Path:
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+    return Path(base) / 'autostart' / 'lintun.desktop'
+
+
+def autostart_enabled() -> bool:
+    return _autostart_file().is_file()
+
+
+def migrate_legacy_autostart():
+    """Replace the previous version's autostart entry (openvpn-gui.desktop)."""
+    old = _autostart_file().with_name('openvpn-gui.desktop')
+    if old.is_file():
+        try:
+            old.unlink()
+            set_autostart(True)
+        except OSError:
+            pass
+
+
+def _desktop_quote(arg: str) -> str:
+    """Quote one argument for an Exec= key (Desktop Entry spec)."""
+    q = '"' + re.sub(r'(["`$\\])', r'\\\1', arg) + '"'
+    # key-file level: backslashes are escaped again, '%' starts a field code
+    return q.replace('\\', '\\\\').replace('%', '%%')
+
+
+def _launch_command() -> str:
+    exe = shutil.which('lintun')
+    if exe:
+        return _desktop_quote(os.path.abspath(exe))
+    launcher = Path(__file__).resolve().parent.parent / 'bin' / 'lintun'
+    if launcher.is_file():
+        return _desktop_quote(str(launcher))
+    return f'{_desktop_quote(sys.executable)} -m lintun'
+
+
+def set_autostart(on: bool):
+    f = _autostart_file()
+    if not on:
+        if f.exists():
+            f.unlink()
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text('[Desktop Entry]\nType=Application\nName=Lintun\n'
+                 f'Exec={_launch_command()} --hidden\nIcon=lintun\nTerminal=false\n'
+                 'X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=5\n')
+
+
+def _open_in_text_editor(path: str) -> bool:
+    """Open a file with the default *text* editor (the .ovpn type opens this app)."""
+    try:
+        desktop = subprocess.run(['xdg-mime', 'query', 'default', 'text/plain'],
+                                 capture_output=True, text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        desktop = ''
+    if desktop and not desktop.startswith('lintun') and shutil.which('gio'):
+        dirs = [os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')]
+        dirs += (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':')
+        for d in dirs:
+            cand = os.path.join(d, 'applications', desktop)
+            if os.path.isfile(cand):
+                try:
+                    subprocess.Popen(['gio', 'launch', cand, path], start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return True
+                except OSError:
+                    break
+    for editor in ('xed', 'gnome-text-editor', 'gedit', 'kate', 'kwrite', 'mousepad', 'pluma',
+                   'featherpad'):
+        exe = shutil.which(editor)
+        if exe:
+            try:
+                subprocess.Popen([exe, path], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except OSError:
+                pass
+    return False

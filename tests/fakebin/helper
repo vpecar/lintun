@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Test stand-in for lintun-helper: same arguments and file layout, no root."""
+import os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+d = os.environ["FAKE_HELPER_DIR"]
+if sys.argv[1] == "stop":
+    os.kill(int(open(f"{d}/{sys.argv[2]}.pid").read()), 15)
+    sys.exit(0)
+_, cmd, pid_id, config, dns = sys.argv
+os.makedirs(d, exist_ok=True)
+log = f"{d}/{pid_id}.log"
+with open(log, "w") as f:
+    f.write("[helper] Options not allowed without an administrator password were ignored: up\n")
+os.execv(f"{here}/openvpn", [f"{here}/openvpn", "--config", "/proc/self/fd/0", "--log-append", log,
+                              "--management", f"{d}/{pid_id}.sock", "unix", "--writepid", f"{d}/{pid_id}.pid"])

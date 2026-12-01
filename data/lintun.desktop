@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lintun
+GenericName=OpenVPN Client
+Comment=OpenVPN client for Linux
+Exec=lintun %F
+Icon=lintun
+Terminal=false
+Categories=Network;Security;Qt;
+Keywords=vpn;openvpn;tunnel;network;
+MimeType=application/x-openvpn-profile;
+StartupNotify=false

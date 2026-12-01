@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Minimal fake OpenVPN speaking the management protocol (for tests only)."""
+import ctypes, os, socket, sys, time
+ctypes.CDLL(None).prctl(15, b"openvpn", 0, 0, 0)  # PR_SET_NAME, like the real binary
+
+a = sys.argv[1:]
+def opt(name, n=1):
+    i = a.index(name)
+    return a[i + 1] if n == 1 else a[i + 1:i + 1 + n]
+mode = os.environ.get("FAKE_MODE", "ok")
+logf = open(opt("--log"), "w", buffering=1) if "--log" in a else open(opt("--log-append"), "a", buffering=1)
+def log(m): logf.write(time.strftime("%Y-%m-%d %H:%M:%S ") + m + "\n")
+if mode == "badconfig":
+    log("Options error: Unrecognized option or missing parameter(s) in client.ovpn:3: bogus")
+    log("Use --help for more information.")
+    sys.exit(1)
+open(opt("--writepid"), "w").write(str(os.getpid()))
+path = opt("--management")
+try: os.unlink(path)
+except OSError: pass
+s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(1)
+log("fake openvpn started")
+tries = 0
+released = False
+user = None
+connected = False
+quit_ = False
+last_state = None
+def st(name, desc="", ip="", rip="", port=""):
+    global last_state
+    last_state = f"{int(time.time())},{name},{desc},{ip},{rip},{port},,"
+    send(">STATE:" + last_state)
+while not quit_:
+    c, _ = s.accept()
+    f = c.makefile("rwb", buffering=0)
+    def send(line, f=f):
+        try:
+            f.write((line + "\r\n").encode())
+        except OSError:
+            pass   # client went away, like real OpenVPN we keep running
+    send(">INFO:OpenVPN Management Interface Version 5 -- type 'help' for more info")
+    if not released: send(">HOLD:Waiting for hold release:0")
+    while True:
+        try:
+            raw = f.readline()
+        except OSError:
+            raw = b""
+        if not raw: break
+        cmd = raw.decode().strip()
+        if cmd.startswith("log") or cmd.startswith("state") or cmd.startswith("bytecount"):
+            send("SUCCESS: ok")
+            if cmd == "state on all":
+                if last_state: send(last_state)
+                send("END")
+            if cmd == "log on all":
+                send(f"{int(time.time())},I,fake openvpn started"); send("END")
+        elif cmd.startswith("needstr"):
+            send("ERROR: needstr command failed -- no such need")
+        elif cmd.startswith("username"):
+            user = cmd.split(" ", 2)[2]; send("SUCCESS: 'Auth' username entered, but not yet verified")
+        elif cmd.startswith("password"):
+            pw = cmd.split(" ", 2)[2]
+            send("SUCCESS: 'Auth' password entered, but not yet verified")
+            tries += 1
+            if pw == '"good"' and user == '"alice"':
+                st("GET_CONFIG"); st("ASSIGN_IP", "", "10.8.0.6")
+                st("CONNECTED", "SUCCESS", "10.8.0.6", "203.0.113.5", "1194")
+                send(">BYTECOUNT:1234,5678")
+                if mode == "drop":
+                    time.sleep(0.3); log("Exiting due to fatal error"); send(">FATAL:server went away"); quit_ = True; break
+            else:
+                send(">PASSWORD:Verification Failed: 'Auth'")
+                if mode == "authexit": quit_ = True; break
+                st("RECONNECTING", "auth-failure")
+                send(">PASSWORD:Need 'Auth' username/password")
+        elif cmd == "pid":
+            send(f"SUCCESS: pid={os.getpid()}")
+        elif cmd.startswith("hold"):
+            send("SUCCESS: hold flag set to OFF" if cmd == "hold off" else "SUCCESS: ok")
+            if cmd != "hold release" or released:
+                continue
+            released = True
+            st("RESOLVE"); st("WAIT"); st("AUTH")
+            send(">PASSWORD:Need 'Auth' username/password")
+        elif cmd == "signal SIGTERM":
+            send("SUCCESS: signal SIGTERM thrown"); st("EXITING", "exit-with-notification"); quit_ = True; break
+        else:
+            send("ERROR: unknown command")
+    c.close()
+s.close()
+try: os.unlink(path)
+except OSError: pass
+log("Exiting")

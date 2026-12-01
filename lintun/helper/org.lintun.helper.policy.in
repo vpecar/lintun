@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Generated from org.lintun.helper.policy.in. Installed by Lintun ("Connect without an administrator password").
+     Lets users of an active local session start and stop VPN connections through
+     the sanitising helper without authenticating. Remove this file to undo. -->
+<policyconfig>
+  <vendor>Lintun</vendor>
+  <action id="org.lintun.helper">
+    <description>Start or stop a VPN connection</description>
+    <message>Authentication is required to start or stop a VPN connection</message>
+    <icon_name>network-vpn</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@HELPER_PATH@</annotate>
+  </action>
+</policyconfig>

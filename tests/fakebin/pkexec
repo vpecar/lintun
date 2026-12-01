@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test stand-in for pkexec. FAKE_PKEXEC_EXIT=126 simulates a dismissed dialog,
+# 127 a denied request. Like the real pkexec it refuses orphaned callers.
+[ "$PPID" = 1 ] && { echo "Refusing to render service to dead parents." >&2; exit 127; }
+if [ -n "$FAKE_PKEXEC_EXIT" ]; then sleep 0.3; exit "$FAKE_PKEXEC_EXIT"; fi
+exec "$@"
