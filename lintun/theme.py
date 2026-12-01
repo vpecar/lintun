@@ -37,7 +37,7 @@ def is_dark() -> bool:
 
 
 def state_colour(state: str) -> str:
-    return {'connected': T['ok'], 'disconnected': T['idle']}.get(state, T['warn'])
+    return {'connected': T['ok'], 'disconnected': T['idle'], 'failed': T['danger']}.get(state, T['warn'])
 
 
 def apply_palette(app):

@@ -84,6 +84,10 @@ QUIET_DROP = {"block-outside-dns", "register-dns", "ip-win32", "route-method", "
               "bind", "lport", "local", "mark", "bind-dev"}
 
 
+def dev_in_use(name: str) -> bool:
+    return os.path.exists(f"/sys/class/net/{name}")
+
+
 class HelperError(Exception):
     pass
 
@@ -249,6 +253,9 @@ def sanitize(text: str, files: dict) -> tuple:
             args = args[:2]
         elif name == "dev" and (len(args) != 1 or not re.match(r"^[A-Za-z0-9_.-]{1,15}$", args[0])):
             raise HelperError("invalid 'dev' name")
+        elif name == "dev" and re.fullmatch(r"tun\d+", args[0]) and dev_in_use(args[0]):
+            notes.append(f"{args[0]} is used by another VPN; the system picks a free tun device.")
+            args = ["tun"]
         elif name == "key-direction" and args[:1] not in (["0"], ["1"]):
             raise HelperError("invalid 'key-direction'")
         out.append(emit(name, args))

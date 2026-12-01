@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QGr
                                QWidget)
 
 from . import APP_NAME, APP_TAGLINE, __version__, theme
+from . import connection as cm
 from .connection import (CONNECTED, CONNECTING, DISCONNECTED, DISCONNECTING, RECONNECTING, STARTING,
                          Connection, format_bytes, format_duration)
 from .dialogs import CredentialsDialog, LicenseDialog, ProfileSettingsDialog, TextPromptDialog
@@ -38,6 +39,12 @@ STATE_LABELS = {
 }
 # Logical pages. The sidebar has three entries; Configuration (Settings, VPN, Log) and
 # About (About, Licenses) are split into tabs.
+# Interfaces that belong to a VPN or tunnel (used to tell "another VPN" from "no VPN").
+VPN_DEVICE_RE = re.compile(r'(tun|tap|wg|ppp|ipsec|vti|tailscale|zt|nordlynx|proton|mullvad|utun)', re.I)
+
+DEGRADED = 'degraded'     # up, but needs attention (amber)
+FAILED = 'failed'         # last attempt failed (red dot in the list)
+
 PAGE_CONNECTIONS, PAGE_ADD, PAGE_LOG, PAGE_SETTINGS, PAGE_ABOUT, PAGE_LICENSES = range(6)
 _TABS = {
     1: ((PAGE_SETTINGS, 'Settings', 'sliders'), (PAGE_ADD, 'VPN', 'plus'), (PAGE_LOG, 'Log', 'log')),
@@ -85,6 +92,11 @@ class MainWindow(QWidget):
         self._dialogs: dict[str, list] = {}       # pid -> open prompt dialogs
         self._was_up: set[str] = set()            # pids that reached CONNECTED
         self._errors: dict[str, str] = {}         # pid -> last failure shown in the card
+        self._route_warned: dict[str, tuple] = {} # pid -> (kind, detail): full tunnel not carrying traffic
+        self._notified: dict[str, set] = {}       # pid -> problems already notified this session
+        self._overlaps: dict[str, str] = {}       # pid -> name of the VPN whose network overlaps
+        self._reconnect: set[str] = set()         # pids to connect again once disconnected
+        self._ticks = 0
         self.tray = None
         self._tray_tries = 0
         self._icon_labels: list[QLabel] = []
@@ -111,7 +123,7 @@ class MainWindow(QWidget):
 
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
-        self._tick.timeout.connect(self._update_details)
+        self._tick.timeout.connect(self._on_tick)
         self._tick.start()
 
         QShortcut(QKeySequence('Ctrl+O'), self, activated=self.import_profiles)
@@ -310,6 +322,20 @@ class MainWindow(QWidget):
         erl.addWidget(self.err_log, 0, Qt.AlignVCenter)
         self.err_bar.hide()
         dl.addWidget(self.err_bar)
+
+        self.warn_bar = QFrame()
+        self.warn_bar.setObjectName('warnbar')
+        wl = QHBoxLayout(self.warn_bar)
+        wl.setContentsMargins(14, 10, 10, 10)
+        self.warn_text = QLabel()
+        self.warn_text.setWordWrap(True)
+        self.warn_text.setTextFormat(Qt.PlainText)
+        wl.addWidget(self.warn_text, 1)
+        self.warn_btn = button('Reconnect', 'plain')
+        self.warn_btn.clicked.connect(lambda: self.reconnect_profile(self.current_pid()))
+        wl.addWidget(self.warn_btn, 0, Qt.AlignVCenter)
+        self.warn_bar.hide()
+        dl.addWidget(self.warn_bar)
 
         dl.addSpacing(6)
         self.btn = QPushButton('Connect')
@@ -718,7 +744,7 @@ class MainWindow(QWidget):
         v.setObjectName('muted')
         col.addWidget(v)
         col.addSpacing(6)
-        d = QLabel('A free and open-source graphical client for OpenVPN on Linux. '
+        d = QLabel('A free and open-source graphical front end for OpenVPN on Linux. '
                    'Licensed under the GNU General Public License v3.0 or later.')
         d.setWordWrap(True)
         col.addWidget(d)
@@ -962,6 +988,15 @@ class MainWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        # Sign-in prompts opened while the window was hidden have no parent: attach
+        # them to the window now and bring them to the front, so none hides behind it.
+        for dialogs in self._dialogs.values():
+            for d in dialogs:
+                if d.parent() is None:
+                    d.setParent(self, d.windowFlags())
+                d.show()
+                d.raise_()
+                d.activateWindow()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -974,33 +1009,48 @@ class MainWindow(QWidget):
             self._fill_tray_menu()
 
     def _aggregate(self):
-        states = [c.state for c in self.connections.values()]
-        if CONNECTED in states:
-            return CONNECTED
-        if any(s != DISCONNECTED for s in states):
+        """Overall state for the tray and sidebar. 'degraded' (amber) when some VPNs
+        are up and others are not, or a VPN is up but not working as intended."""
+        live = [c for c in self.connections.values() if c.state != DISCONNECTED]
+        if not live:
+            return DISCONNECTED
+        up = [c for c in live if c.state == CONNECTED]
+        if not up:
             return CONNECTING
-        return DISCONNECTED
+        if len(up) < len(live) or any(c.profile.id in self._route_warned or c.profile.id in self._overlaps
+                                      for c in up):
+            return DEGRADED
+        return CONNECTED
 
     def _update_tray(self):
         agg = self._aggregate()
         live = [c for c in self.connections.values() if c.state != DISCONNECTED]
         # sidebar status
         self.side_dot.set_colour(theme.state_colour(agg))
+        up = [c for c in live if c.state == CONNECTED]
         if not live:
             self.side_status.setText('Not connected')
             self.side_ip.setText('')
-        else:
-            c = next((c for c in live if c.state == CONNECTED), live[0])
-            more = f' (+{len(live) - 1})' if len(live) > 1 else ''
-            self.side_status.setText(f'{STATE_LABELS[c.state]} · {c.profile.name}{more}')
+        elif len(live) == 1:
+            c = live[0]
+            self.side_status.setText(f'{STATE_LABELS[c.state]} · {c.profile.name}')
             self.side_ip.setText(c.local_ip if c.state == CONNECTED else '')
+        else:
+            self.side_status.setText(f'{len(up)} VPNs connected' if len(up) == len(live)
+                                     else f'{len(up)} of {len(live)} VPNs connected')
+            fm = self.side_ip.fontMetrics()
+            lines = [fm.elidedText(f'{c.profile.name}: {c.local_ip or STATE_LABELS[c.state]}', Qt.ElideMiddle, 196)
+                     for c in live[:4]]
+            if len(live) > 4:
+                lines.append(f'and {len(live) - 4} more')
+            self.side_ip.setText('\n'.join(lines))
         if not self.tray:
             return
         self.tray.setIcon(theme.app_icon(theme.state_colour(agg) if agg != DISCONNECTED else None))
-        lines = [APP_NAME]
+        lines_hint = 'Some VPNs need attention' if agg == DEGRADED else ''
+        lines = [APP_NAME] + ([lines_hint] if lines_hint else [])
         for c in live:
-            extra = f' – {c.local_ip}' if c.state == CONNECTED and c.local_ip else ''
-            lines.append(f'{c.profile.name}: {STATE_LABELS[c.state]}{extra}')
+            lines.append(f'{c.profile.name}: {self._row_text(c)[1]}')
         if len(lines) == 1:
             lines.append('Not connected')
         self.tray.setToolTip('\n'.join(lines))
@@ -1171,10 +1221,21 @@ class MainWindow(QWidget):
             conn = self.connections.get(pid)
             if not conn:
                 continue
-            text = STATE_LABELS[conn.state]
-            if conn.state == CONNECTED and conn.local_ip:
-                text += f' · {conn.local_ip}'
-            row.set_state(conn.state, text)
+            row.set_state(*self._row_text(conn))
+
+    def _row_text(self, conn):
+        """(state for the dot colour, text) for a profile row."""
+        pid = conn.profile.id
+        if conn.state == CONNECTED and pid in self._route_warned:
+            return DEGRADED, 'Connected · not carrying traffic'
+        if conn.state == CONNECTED and pid in self._overlaps:
+            return DEGRADED, 'Connected · network overlaps'
+        if conn.state == DISCONNECTED and pid in self._errors:
+            return FAILED, 'Connection failed'
+        text = STATE_LABELS[conn.state]
+        if conn.state == CONNECTED and conn.local_ip:
+            text += f' · {conn.local_ip}'
+        return conn.state, text
 
     def _sync_log_combo(self):
         self.log_combo.blockSignals(True)
@@ -1217,8 +1278,9 @@ class MainWindow(QWidget):
         self.orb.set_state(c.state)
         if self.prof_name.full_text() != c.profile.name:
             self.prof_name.setText(c.profile.name)
-        self.state_text.setText(STATE_LABELS[c.state])
-        self.state_text.setStyleSheet(f'color:{colour};')
+        attention = c.state == CONNECTED and (pid in self._route_warned or pid in self._overlaps)
+        self.state_text.setText('Connected – needs attention' if attention else STATE_LABELS[c.state])
+        self.state_text.setStyleSheet(f'color:{T["warn"] if attention else colour};')
         detail = c.detail if c.detail and c.detail != STATE_LABELS[c.state] else ''
         if c.state == DISCONNECTED and pid in self._errors:
             detail = ''
@@ -1227,6 +1289,11 @@ class MainWindow(QWidget):
         err = self._errors.get(pid) if c.state == DISCONNECTED else None
         self.err_text.setText(err or '')
         self.err_bar.setVisible(bool(err))
+        warn = self._card_warning(c) if c.state == CONNECTED else ''
+        if self.warn_text.text() != warn:
+            self.warn_text.setText(warn)
+        self.warn_btn.setVisible(self._route_warned.get(pid, (None,))[0] == 'direct')
+        self.warn_bar.setVisible(bool(warn))
 
         live = c.state != DISCONNECTED
         self.tiles_box.setVisible(live)
@@ -1260,6 +1327,113 @@ class MainWindow(QWidget):
         self.btn.setIcon(theme.icon('power', '#ffffff' if kind != 'busy' else T['text'], 20))
         self.btn.setIconSize(QSize(20, 20))
 
+    def _card_warning(self, c) -> str:
+        pid, name = c.profile.id, c.profile.name
+        kind, detail = self._route_warned.get(pid, (None, ''))
+        if kind == 'other':
+            return (f'Your internet traffic is not going through this VPN: {detail} already carries it. '
+                    f'Only one VPN can carry all traffic. Disconnect {detail}, then reconnect {name}.')
+        if kind == 'foreign':
+            return (f'Your internet traffic is not going through this VPN: another VPN that Lintun does not '
+                    f'manage ({detail}) carries it. Only one VPN can carry all traffic.')
+        if kind == 'direct':
+            return ('Your internet traffic is not going through this VPN: it goes out directly, '
+                    'unprotected. Reconnect to fix it.')
+        if pid in self._overlaps:
+            return (f'This VPN\'s network ({c.local_net}) overlaps with {self._overlaps[pid]}. '
+                    'Addresses in that range reach only one of the two VPNs.')
+        return ''
+
+    # ================================================================ routing checks
+    def _on_tick(self):
+        self._update_details()
+        self._ticks += 1
+        if self._ticks % 5 == 0:
+            self._check_routes()
+
+    def _check_routes(self):
+        """Full-tunnel VPNs that do not carry traffic, and overlapping VPN networks."""
+        conns = list(self.connections.values())
+        full = [c for c in conns if c.state == CONNECTED and c.full_tunnel]
+        devices = None
+        if full:
+            devices = cm.route_devices({c.remote_ip for c in conns if c.remote_ip})
+        owners = {c.tun_dev: c for c in conns if c.state != DISCONNECTED and c.tun_dev}
+        changed = False
+        for c in conns:                       # pass 1: fresh facts for every connection
+            before = c.routing_ok
+            c.check_routing(devices)
+            changed |= before != c.routing_ok
+            if c.state == CONNECTED and c.saw_push and c.profile.extra.get('full_tunnel') != c.full_tunnel:
+                c.profile.extra['full_tunnel'] = c.full_tunnel     # remembered for next time
+                self.store.save()
+        for c in conns:                       # pass 2: what is wrong, and with whom
+            pid = c.profile.id
+            if c not in full:
+                if pid in self._route_warned and c.state == CONNECTED:
+                    del self._route_warned[pid]
+                    changed = True
+                continue
+            if c.routing_ok is None or devices is None:   # unknown right now (network flapping): keep as is
+                continue
+            reason = None
+            if c.routing_ok is False:
+                dev = next((d for d in devices if d != c.tun_dev), devices[0])
+                other = owners.get(dev)
+                if other and other is not c:
+                    reason = ('other', other.profile.name)
+                elif VPN_DEVICE_RE.match(dev):
+                    reason = ('foreign', dev)
+                else:
+                    reason = ('direct', dev)
+            if reason != self._route_warned.get(pid):
+                changed = True
+                if reason:
+                    self._route_warned[pid] = reason
+                    self._warn_once(c, reason[0], f'{c.profile.name}: traffic is not going through this VPN')
+                else:
+                    self._route_warned.pop(pid, None)
+        overlaps = self._find_overlaps()
+        for pid, other in overlaps.items():
+            if self._overlaps.get(pid) != other:
+                self._overlaps[pid] = other
+                changed = True
+                c = self.connections[pid]
+                self._warn_once(c, 'overlap:' + other, f'{c.profile.name}: network overlaps {other}')
+        for pid in set(self._overlaps) - set(overlaps):
+            if self.connections[pid].state == CONNECTED:
+                del self._overlaps[pid]
+                changed = True
+        if changed:
+            self._refresh_rows()
+            self._update_tray()
+            self._update_details()
+
+    def _find_overlaps(self) -> dict[str, str]:
+        """pid -> name of an earlier-connected VPN whose network overlaps this one's."""
+        up = sorted((c for c in self.connections.values() if c.state == CONNECTED and c.local_net),
+                    key=lambda c: c.first_up or 0)
+        res = {}
+        for i, c in enumerate(up):
+            for o in up[:i]:
+                if c.local_net.overlaps(o.local_net):
+                    res[c.profile.id] = o.profile.name
+                    break
+        return res
+
+    def _warn_once(self, c, key: str, title: str):
+        """Notify about a problem once per connection session."""
+        seen = self._notified.setdefault(c.profile.id, set())
+        if key in seen or c.replaying:
+            return
+        seen.add(key)
+        self._warn(title, self._card_warning(c))
+
+    def _warn(self, title: str, message: str):
+        self._notify(title, message, warn=True)
+        if self.isVisible():
+            self.toast.show_text(title, 'error', 5000)
+
     # ================================================================ connection events
     def _on_state(self, pid, state, detail):
         conn = self.connections.get(pid)
@@ -1267,6 +1441,10 @@ class MainWindow(QWidget):
             return
         if state != DISCONNECTED:
             self._errors.pop(pid, None)
+        if state == DISCONNECTED:
+            self._route_warned.pop(pid, None)
+            self._overlaps.pop(pid, None)
+            self._notified.pop(pid, None)
         self._refresh_rows()
         self._update_tray()
         if pid == self.current_pid():
@@ -1280,7 +1458,13 @@ class MainWindow(QWidget):
                              f'VPN address: {conn.local_ip}' if conn.local_ip else 'Connected')
                 if self.isVisible():
                     self.toast.show_text(f'Connected to {conn.profile.name}', 'ok')
-        elif state == DISCONNECTED:
+        # Routes appear/disappear around state changes; look again shortly.
+        QTimer.singleShot(1500, self._check_routes)
+        if state == DISCONNECTED and pid in self._reconnect:
+            self._reconnect.discard(pid)
+            if not self._quitting:
+                QTimer.singleShot(300, lambda pid=pid: self.connect_profile(pid))
+        if state == DISCONNECTED:
             self._close_dialogs(pid)
             was_up = pid in self._was_up
             self._was_up.discard(pid)
@@ -1331,22 +1515,31 @@ class MainWindow(QWidget):
         for dlg in list(self._dialogs.get(pid, [])):
             dlg.reject()
 
-    def _run_prompt(self, pid, dlg) -> bool | None:
-        """exec() a prompt for a connection; None if the session ended meanwhile."""
+    def _run_prompt(self, pid, dlg, on_done):
+        """Show a prompt for a connection without blocking: each VPN's dialog is
+        answered on its own, in any order. on_done(accepted) runs only if the
+        connection's session is still the one that asked."""
         conn = self.connections.get(pid)
         if not conn or not conn.busy:
-            return None
+            dlg.deleteLater()
+            return
         session = conn.session
         self._track(pid, dlg)
-        try:
-            QTimer.singleShot(0, lambda: (dlg.raise_(), dlg.activateWindow()))
-            ok = dlg.exec() == 1
-        finally:
+
+        def finished(code):
             self._untrack(pid, dlg)
-        conn = self.connections.get(pid)
-        if not conn or conn.session != session or not conn.busy:
-            return None
-        return ok
+            c = self.connections.get(pid)
+            try:
+                if c and c.session == session and c.busy:
+                    on_done(code == 1)
+            finally:
+                dlg.deleteLater()
+
+        dlg.finished.connect(finished)
+        dlg.setWindowModality(Qt.NonModal)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _on_password(self, pid, req):
         conn = self.connections.get(pid)
@@ -1358,10 +1551,13 @@ class MainWindow(QWidget):
                 d.reject()
         retry = self._auth_retry.pop(pid, False)
         dlg = CredentialsDialog(conn.profile, req, retry=retry, parent=self._dialog_parent())
-        res = self._run_prompt(pid, dlg)
-        if res is None or dlg.superseded:
-            return
-        if res:
+
+        def done(ok):
+            if dlg.superseded:
+                return
+            if not ok:
+                conn.cancel_credentials()
+                return
             user, pw, resp = dlg.values()
             if req.need_username and req.crv1_state is None and req.kind == 'Auth':
                 prof = conn.profile
@@ -1369,8 +1565,8 @@ class MainWindow(QWidget):
                 prof.username = user if prof.remember_username else ''
                 self.store.save()
             conn.send_credentials(req, user, pw, resp)
-        else:
-            conn.cancel_credentials()
+
+        self._run_prompt(pid, dlg, done)
 
     def _on_confirm(self, pid, name, message):
         conn = self.connections.get(pid)
@@ -1378,33 +1574,21 @@ class MainWindow(QWidget):
             return
         dlg = MessageDialog(self._dialog_parent(), conn.profile.name, message, icon_name='key',
                             buttons=(('Cancel', 'plain', False), ('OK', 'primary', True)))
-        res = self._run_prompt(pid, dlg)
-        if res is None:
-            return
-        conn.answer_confirm(name, bool(res) and dlg.choice == 'OK')
+        self._run_prompt(pid, dlg, lambda ok: conn.answer_confirm(name, ok and dlg.choice == 'OK'))
 
     def _on_input(self, pid, name, message):
         conn = self.connections.get(pid)
         if not conn:
             return
         dlg = TextPromptDialog(conn.profile.name, message, parent=self._dialog_parent())
-        res = self._run_prompt(pid, dlg)
-        if res is None:
-            return
-        conn.answer_input(name, dlg.value() if res else None)
+        self._run_prompt(pid, dlg, lambda ok: conn.answer_input(name, dlg.value() if ok else None))
 
     def _on_challenge(self, pid, echo, text):
         conn = self.connections.get(pid)
         if not conn:
             return
         dlg = TextPromptDialog(conn.profile.name, text, echo=echo, parent=self._dialog_parent())
-        res = self._run_prompt(pid, dlg)
-        if res is None:
-            return
-        if res:
-            conn.answer_challenge(dlg.value())
-        else:
-            conn.disconnect_vpn()
+        self._run_prompt(pid, dlg, lambda ok: conn.answer_challenge(dlg.value()) if ok else conn.disconnect_vpn())
 
     def _on_open_url(self, pid, url):
         q = QUrl(url)
@@ -1428,10 +1612,30 @@ class MainWindow(QWidget):
         elif conn.state != DISCONNECTING:
             conn.disconnect_vpn()
 
+    def reconnect_profile(self, pid):
+        conn = self.connections.get(pid)
+        if not conn or conn.state in (DISCONNECTED, DISCONNECTING):
+            return
+        self._reconnect.add(pid)
+        self._notified.pop(pid, None)
+        conn.disconnect_vpn()
+
     def connect_profile(self, pid):
         conn = self.connections[pid]
-        if conn.state != DISCONNECTED:
+        if conn.state != DISCONNECTED or self._quitting:
             return
+        if conn.expects_full_tunnel:
+            others = [o.profile.name for o in self.connections.values() if o is not conn and (
+                (o.state == CONNECTED and o.full_tunnel and o.routing_ok is not False)
+                or (o.state not in (DISCONNECTED, CONNECTED) and o.expects_full_tunnel))]
+            if others and not ask(
+                    self._dialog_parent(), 'Another VPN carries all traffic',
+                    f'{others[0]} is set to send all your internet traffic through its VPN.',
+                    f'{conn.profile.name} wants to do the same, and only one VPN can. If you connect, '
+                    f'{conn.profile.name} will not carry your traffic, and when {others[0]} disconnects '
+                    'your traffic goes out directly.\n\nDisconnect the other VPN first, or connect anyway.',
+                    yes='Connect anyway'):
+                return
         self._errors.pop(pid, None)
         if pid == self.current_pid():
             self.logview.clear()
@@ -1586,6 +1790,7 @@ class MainWindow(QWidget):
             # Programmatic close (QApplication.quit, session logout): never block
             # on a dialog; leave tunnels running so they can be re-attached.
             self._quitting = True
+            self._reconnect.clear()
             for c in self.connections.values():
                 c.shutdown_detach()
             ev.accept()
@@ -1619,11 +1824,13 @@ class MainWindow(QWidget):
                 return
             if dlg.choice == 'Disconnect & quit':
                 self._quitting = True
+                self._reconnect.clear()
                 for c in active:
                     c.disconnect_vpn()
                 self._wait_then_exit(active, deadline=time.monotonic() + 12)
                 return
         self._quitting = True
+        self._reconnect.clear()
         for c in self.connections.values():
             c.shutdown_detach()
         if self.tray:

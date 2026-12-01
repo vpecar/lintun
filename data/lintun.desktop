@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Lintun
-GenericName=OpenVPN Client
-Comment=OpenVPN client for Linux
+GenericName=VPN Manager
+Comment=GUI for OpenVPN on Linux
 Exec=lintun %F
 Icon=lintun
 Terminal=false

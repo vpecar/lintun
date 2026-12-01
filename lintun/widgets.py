@@ -329,12 +329,31 @@ class Toast(QLabel):
         self.setAlignment(Qt.AlignCenter)
         self._t = QTimer(self)
         self._t.setSingleShot(True)
-        self._t.timeout.connect(self.hide)
+        self._t.timeout.connect(self._next)
+        self._queue: list[tuple[str, str, int]] = []
 
     COLOURS = {'info': ('accent_soft', 'accent_text'), 'ok': ('ok_soft', 'ok'),
                'error': ('danger_soft', 'danger')}
 
     def show_text(self, text: str, kind: str = 'info', ms: int = 3500):
+        """Show a message. If one is already showing (e.g. two VPNs fail at once),
+        it is cut short and the new one follows, so none is lost."""
+        if self.isVisible() and self._t.isActive():
+            if text == self.text() or any(q[0] == text for q in self._queue):
+                return
+            self._queue.append((text, kind, ms))
+            del self._queue[:-4]
+            self._t.start(min(self._t.remainingTime(), 1500))
+            return
+        self._show(text, kind, ms)
+
+    def _next(self):
+        if self._queue:
+            self._show(*self._queue.pop(0))
+        else:
+            self.hide()
+
+    def _show(self, text: str, kind: str, ms: int):
         self.kind = kind
         self.setTextFormat(Qt.PlainText)
         self.setWordWrap(True)

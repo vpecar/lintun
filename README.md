@@ -1,6 +1,6 @@
-# Lintun – OpenVPN client for Linux
+# Lintun – GUI for OpenVPN on Linux
 
-A free, open-source desktop client for [OpenVPN](https://openvpn.net/community/) on Linux.
+A free, open-source graphical front end for [OpenVPN](https://openvpn.net/community/) on Linux.
 Import your `.ovpn` files, click **Connect**, and the app handles the rest. A tray icon shows
 whether you're connected.
 
@@ -21,7 +21,8 @@ whether you're connected.
 - Imported profiles: certificates and keys they refer to by relative path are
   copied into private storage (`~/.config/lintun/profiles`, mode 0700), so deleting the
   download later doesn't break the profile.
-- One click to connect or disconnect. Several profiles can be connected at once.
+- One click to connect or disconnect. Several profiles can be connected at once (see
+  [Several VPNs at once](#several-vpns-at-once)).
 - Supported prompts:
   - username/password (the username can be remembered; passwords are never saved)
   - private-key passphrase
@@ -97,6 +98,28 @@ OpenVPN needs root to create the tunnel device and routes. The GUI itself never 
 4. **Disconnect** sends `signal SIGTERM` over the management interface.
 
 OpenVPN runs detached from the GUI, so closing or crashing the GUI doesn't drop the VPN.
+
+### Several VPNs at once
+
+Each profile runs its own OpenVPN process with its own tunnel device (`tun0`, `tun1`, …), so
+several can be connected together, for example the office VPN plus a home lab. Things to know:
+
+![Three VPNs connected; one is flagged because another VPN already carries all traffic](docs/several-vpns.png)
+
+
+- **Only one VPN can carry all your internet traffic.** If a profile uses `redirect-gateway`
+  while another such VPN is connected, Lintun asks first. If a VPN that should carry all
+  traffic doesn't (another VPN owns the routes, or the other one disconnected and traffic now
+  leaves directly), the profile turns amber, shows a warning with **Reconnect**, and you get a
+  notification.
+- **DNS:** a full-tunnel VPN receives all DNS queries. A split-tunnel VPN only receives queries
+  for the domains it pushes (or all queries if it pushes none and no other VPN takes them).
+- If two VPNs use the same internal network (both `10.8.0.0/24`, say), addresses in that range
+  reach only one of them. Lintun warns about it.
+- Sign-in prompts of different VPNs are independent; answer them in any order.
+- A profile that insists on a device name already in use (`dev tun0`) gets a free one instead.
+- On systems that use `resolvconf` instead of systemd-resolved, DNS servers of all connected
+  VPNs end up in one list, so internal names of the second VPN may not resolve.
 
 ### Connecting without an administrator password
 

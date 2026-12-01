@@ -174,7 +174,7 @@ Recommends: polkitd | policykit-1
 Section: net
 Priority: optional
 Description: {tagline}
- {name} is a free, open-source desktop client for OpenVPN on Linux. Import
+ {name} is a free, open-source graphical front end for OpenVPN on Linux. Import
  your .ovpn files or set up a connection by hand, then connect with one click.
  It shows live status, traffic and logs, handles username/password, OTP and
  web sign-in, applies the VPN's DNS servers, and sits in the system tray.

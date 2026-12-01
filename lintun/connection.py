@@ -13,8 +13,11 @@ can be re-attached on the next start.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import pwd
+import re
+import shutil
 import signal
 import subprocess
 import time
@@ -26,7 +29,7 @@ from . import __version__
 from . import management as mg
 from . import paths
 from .paths import find_dns_script, find_openvpn, find_pkexec, runtime_dir
-from .profiles import Profile, config_has_directive
+from .profiles import Profile, config_has_directive, parse_directives
 
 # High level states exposed to the UI
 DISCONNECTED = "disconnected"
@@ -320,6 +323,10 @@ class Connection(QObject):
             "--setenv", "IV_GUI_VER", f"lintun_{__version__}",
             "--setenv", "IV_SSO", "openurl,webauth,crtext",
         ]
+        busy = busy_fixed_dev(config_text)
+        if busy:
+            self._append_log(f"[gui] {busy} is used by another VPN; letting the system pick a free tun device")
+            args += ["--dev", "tun"]
         if self.profile.apply_dns:
             script = find_dns_script()
             if not script:
@@ -351,6 +358,97 @@ class Connection(QObject):
         self.local_ip = self.local_ipv6 = self.remote_ip = self.remote_port = ""
         self.connected_since = None
         self.last_error = ""
+        # Routing facts, learnt from the log (see _note_log_line)
+        self.tun_dev = ""                 # e.g. "tun1"
+        self.local_net = None             # ipaddress.IPv4Network of the tunnel
+        self.pushed_redirect = False      # server pushed redirect-gateway
+        self._all_routes: set[str] = set()   # 0.0.0.0/0 or its halves routed into the tunnel
+        self.saw_push = False             # the server's PUSH_REPLY is in the log we have
+        self.routing_ok: bool | None = None   # full tunnel really carries traffic?
+        self.first_up: float | None = None    # first CONNECTED of this session
+
+    # ------------------------------------------------------------ routing
+    def config_redirects(self) -> bool:
+        """The profile itself sends all IPv4 traffic through the VPN (redirect-gateway
+        without '!ipv4')."""
+        names, nopull, redirect = set(), False, False
+        try:
+            text = self.profile.config_path.read_text(errors="replace")
+        except OSError:
+            return False
+        for name, args, _ in parse_directives(text):
+            names.add(name)
+            if name == "redirect-gateway" and "!ipv4" not in args:
+                redirect = True
+            if name == "pull-filter" and len(args) >= 2 and args[0] == "ignore" \
+                    and args[1].startswith("redirect-gateway"):
+                nopull = True
+        self._ignores_pushed_redirect = nopull or "route-nopull" in names
+        return redirect
+
+    @property
+    def full_tunnel(self) -> bool:
+        """All IPv4 traffic is meant to go through this VPN: redirect-gateway in the
+        profile or pushed by the server, or routes covering 0.0.0.0/0."""
+        own = self.config_redirects()
+        pushed = self.pushed_redirect and not getattr(self, "_ignores_pushed_redirect", False)
+        if not self.saw_push and not self._all_routes:
+            # Re-attached after the log history rotated: use what we saw last time.
+            pushed = bool(self.profile.extra.get("full_tunnel"))
+        return own or pushed or self._all_routes >= {"0.0.0.0/1", "128.0.0.0/1"} \
+            or "0.0.0.0/0" in self._all_routes
+
+    @property
+    def expects_full_tunnel(self) -> bool:
+        """Before connecting: will this profile want all traffic? (profile, or what
+        the server pushed last time)."""
+        return self.config_redirects() or bool(self.profile.extra.get("full_tunnel"))
+
+    def check_routing(self, devices: list[str] | None) -> bool | None:
+        """Given the devices internet traffic currently leaves through (see
+        route_devices), does this connected full tunnel carry it? None when not
+        applicable; unchanged when the devices are unknown."""
+        if self.state != CONNECTED or not self.full_tunnel:
+            self.routing_ok = None
+            return None
+        if not self.tun_dev and self.local_ip:
+            self.tun_dev = device_with_address(self.local_ip) or ""
+        if devices is None or not self.tun_dev:
+            return self.routing_ok
+        self.routing_ok = self.tun_dev in devices
+        return self.routing_ok
+
+    def _note_log_line(self, msg: str):
+        m = _RE_TUN.search(msg)
+        if m:
+            self.tun_dev = m.group(1)
+            return
+        m = _RE_ADDR.search(msg)
+        if m:
+            try:
+                self.local_net = ipaddress.ip_interface(m.group(1)).network
+            except ValueError:
+                pass
+            return
+        m = _RE_PTP.search(msg)
+        if m:
+            try:
+                a, b = ipaddress.ip_address(m.group(1)), ipaddress.ip_address(m.group(2))
+                net = ipaddress.ip_network(f"{a}/30", strict=False)
+                self.local_net = net if b in net else ipaddress.ip_network(f"{a}/32")
+            except ValueError:
+                pass
+            return
+        m = _RE_ROUTE.search(msg)
+        if m:
+            self._all_routes.add(m.group(1))
+            return
+        if "PUSH: Received control message" in msg:
+            if "PUSH_REPLY" in msg:
+                self.saw_push = True
+            for flags in re.findall(r"redirect-gateway([^,']*)", msg):
+                if "!ipv4" not in flags:
+                    self.pushed_redirect = True
 
     def _cleanup_stale_files(self):
         for p in (self.socket_path, self.pid_path):
@@ -523,6 +621,7 @@ class Connection(QObject):
             return
         msg = mg.parse_log(line)
         if msg:
+            self._note_log_line(msg)
             self._append_log(msg)
 
     def _end_replay(self):
@@ -562,6 +661,7 @@ class Connection(QObject):
     def _rt_log(self, payload):
         msg = mg.parse_log(payload)
         if msg:
+            self._note_log_line(msg)
             self._append_log(msg)
 
     def _rt_bytecount(self, payload):
@@ -620,6 +720,8 @@ class Connection(QObject):
             self.local_ipv6 = st.local_ipv6
             self.remote_ip, self.remote_port = st.remote_ip, st.remote_port
             self.connected_since = float(st.timestamp)
+            if self.first_up is None:
+                self.first_up = self.connected_since
             if self.state == DISCONNECTING:
                 return
             if st.description == "SUCCESS":
@@ -733,6 +835,67 @@ def _pid_alive(pid: int, require_openvpn: bool = False) -> bool:
         return False
     # "lintun-helper" is the helper (comm is cut to 15 characters) before it execs OpenVPN.
     return comm == "openvpn" if require_openvpn else comm in ("openvpn", "pkexec", "lintun-helper")
+
+
+_RE_TUN = re.compile(r"(?:TUN/TAP|DCO) device (\S+) opened")
+_RE_ADDR = re.compile(r"net_addr_v4_add: (\d+\.\d+\.\d+\.\d+/\d+) dev")
+_RE_PTP = re.compile(r"net_addr_ptp_v4_add: (\d+\.\d+\.\d+\.\d+) peer (\d+\.\d+\.\d+\.\d+)")
+_RE_ROUTE = re.compile(r"net_route_v4_add: (0\.0\.0\.0/[01]|128\.0\.0\.0/1) ")
+# Public addresses in each half of the IPv4 space (no packets are sent; "ip route
+# get" only asks the kernel). Deliberately not well-known resolvers such as 1.1.1.1,
+# which profiles sometimes route around the tunnel.
+PROBES = ("62.0.0.1", "151.0.0.1", "45.0.0.1", "185.0.0.1")
+
+
+def _ip_tool() -> str | None:
+    return shutil.which("ip") or next((p for p in ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip")
+                                       if os.access(p, os.X_OK)), None)
+
+
+def route_devices(avoid=()) -> list[str] | None:
+    """Devices the kernel uses for internet traffic (IPv4), one per half of the
+    address space. ``avoid``: VPN server addresses (routed outside the tunnel).
+    None if this cannot be determined (no 'ip', no network)."""
+    ip = _ip_tool()
+    if not ip:
+        return None
+    devs = []
+    for half in (PROBES[0::2], PROBES[1::2]):
+        target = next((t for t in half if t not in avoid), None)
+        if not target:
+            continue
+        try:
+            out = subprocess.run([ip, "-o", "route", "get", target], capture_output=True,
+                                 text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        m = re.search(r"\bdev (\S+)", out)
+        if not m:
+            return None
+        devs.append(m.group(1))
+    return devs or None
+
+
+def device_with_address(addr: str) -> str | None:
+    """The interface that has this local IPv4 address (when the log did not say)."""
+    ip = _ip_tool()
+    if not ip:
+        return None
+    try:
+        out = subprocess.run([ip, "-o", "-4", "addr", "show", "to", addr], capture_output=True,
+                             text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.match(r"\d+:\s+(\S+?)(?:@\S+)?\s", out)
+    return m.group(1) if m else None
+
+
+def busy_fixed_dev(config_text: str) -> str | None:
+    """A fixed 'dev tunN' in the profile that already exists (another VPN uses it)."""
+    for name, args, _ in parse_directives(config_text):
+        if name == "dev" and args and re.fullmatch(r"tun\d+", args[0]):
+            return args[0] if os.path.exists(f"/sys/class/net/{args[0]}") else None
+    return None
 
 
 def format_bytes(n: int) -> str:
