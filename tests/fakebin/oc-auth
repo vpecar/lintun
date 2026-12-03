@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Test stand-in for "openconnect --protocol=fortinet|f5 --authenticate": the same
+"""Test stand-in for "openconnect --protocol=fortinet|f5 --authenticate" (anyconnect is
+handed to fakebin/openconnect): the same
 stderr prompts (no newline after a prompt) and stdout result lines as
 openconnect 9.12, without network.
 
@@ -17,6 +18,10 @@ signal.signal(signal.SIGTERM, lambda *a: (err("fgets (stdin): Inappropriate ioct
 
 args = sys.argv[1:]
 proto = next((a.split("=", 1)[1] for a in args if a.startswith("--protocol=")), "anyconnect")
+if proto == "anyconnect":
+    # Cisco: the sign-in mode of fakebin/openconnect (its FAKE_OC_* knobs).
+    here = os.path.dirname(os.path.abspath(__file__))
+    os.execv(sys.executable, [sys.executable, os.path.join(here, "openconnect")] + args)
 user = next((a.split("=", 1)[1] for a in args if a.startswith("--user=")), None)
 servercert = next((a.split("=", 1)[1] for a in args if a.startswith("--servercert=")), None)
 url = args[-1]

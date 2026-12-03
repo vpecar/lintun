@@ -67,7 +67,7 @@ class _Base(unittest.TestCase):
         return widget.isVisibleTo(self.win)
 
     def set_type(self, kind):
-        self.win.f_type.set_value(kind, emit=True)
+        self.win.set_form_kind(kind)
 
 
 @unittest.skipUnless(BACKEND, "FortiGate/F5 backend (tunnelcfg, tunnel, create_tunnel) not available yet")
@@ -429,6 +429,196 @@ class SettingsDialogTest(_Base):
             self.win.connections.pop("x", None)
         self.assertEqual(len(asked), 1)
         self.assertEqual(conn.state, cm.DISCONNECTED)
+
+
+@unittest.skipUnless(BACKEND, "Cisco backend not available")
+class CiscoFormTest(_Base):
+    """Configuration -> VPN for Cisco AnyConnect, its settings and the saved group."""
+
+    def make(self, server="vpn.example.com", **fields):
+        w = self.win
+        self.set_type("cisco")
+        w.n_name.setText("Office Cisco")
+        w.n_server.setText(server)
+        w.n_traffic.set_value("full", emit=True)
+        for name, value in fields.items():
+            getattr(w, name).setText(value)
+        w._create_clicked()
+        self.assertFalse(w.f_err.isVisibleTo(w), w.f_err_text.text())
+        prof = self.store.profiles[-1]
+        return prof, json.loads(Path(prof.config).read_text())
+
+    def test_rows_and_type_selector_fit(self):
+        w = self.win
+        w.resize(w.minimumSize())
+        app.processEvents()
+        self.set_type("cisco")
+        app.processEvents()
+        for wdg in (w.n_auth, w.n_user, w.n_group, w.n_usergroup, w.n_csd, w.n_useragent, w.n_traffic,
+                    w.n_dns, w.n_port):
+            self.assertTrue(self.shown(wdg), wdg)
+        for wdg in (w.n_realm, w.n_engine, w.n_otp, w.n_ike, w.n_psk, w.n_cert):
+            self.assertFalse(self.shown(wdg), wdg)
+        w.n_auth.set_value("saml", emit=True)
+        self.assertFalse(self.shown(w.n_csd) or self.shown(w.n_user))
+        self.assertTrue(self.shown(w.n_group) and self.shown(w.n_usergroup))
+        w.n_auth.set_value("cert", emit=True)
+        self.assertTrue(self.shown(w.n_cert) and self.shown(w.n_csd))
+        self.set_type("f5")
+        self.assertFalse(self.shown(w.n_group) or self.shown(w.n_csd) or self.shown(w.n_useragent))
+        # Four types (FortiGate with SSL VPN | IPsec tabs) at the minimum window width: every
+        # button whole and inside the window.
+        for kind in ("fortinet-ipsec", "cisco", "f5", "fortinet", "openvpn"):   # each one selected (bold) once
+            self.set_type(kind)
+            app.processEvents()
+        self.set_type("fortinet-ipsec")
+        app.processEvents()
+        self.assertEqual([k for k, _ in mw.VPN_TYPES], ["openvpn", "fortigate", "f5", "cisco"])
+        self.assertEqual([k for k, _ in mw.FORTIGATE_TABS], ["fortinet", "fortinet-ipsec"])
+        self.assertTrue(self.shown(w.f_forti))
+        for key, btn in [*w.f_type._buttons.items(), *w.f_forti._buttons.items()]:
+            left = btn.mapTo(w, btn.rect().topLeft()).x()
+            self.assertTrue(btn.isVisibleTo(w), key)
+            self.assertGreaterEqual(btn.width(), btn.sizeHint().width(), key)
+            self.assertLessEqual(left + btn.width(), w.width() - 20, key)
+
+    def test_fortigate_tabs_by_clicking(self):
+        w = self.win
+        self.assertFalse(self.shown(w.f_forti))
+        w.f_type._buttons["fortigate"].click()
+        self.assertTrue(self.shown(w.f_forti))
+        self.assertEqual(w.form_kind(), "fortinet")            # SSL VPN is the first tab
+        self.assertTrue(self.shown(w.n_engine) and not self.shown(w.n_ike))
+        w.f_forti._buttons["fortinet-ipsec"].click()
+        self.assertEqual(w.form_kind(), "fortinet-ipsec")
+        self.assertTrue(self.shown(w.n_ike) and not self.shown(w.n_engine))
+        w.f_type._buttons["f5"].click()
+        self.assertFalse(self.shown(w.f_forti))
+        self.assertEqual(w.form_kind(), "f5")
+        w.f_type._buttons["fortigate"].click()                 # the tab chosen before is kept
+        self.assertEqual(w.form_kind(), "fortinet-ipsec")
+
+    def test_create_with_group_url_split_from_the_server(self):
+        prof, data = self.make("https://vpn.example.com/employees", n_group="Employees",
+                               n_useragent="AnyConnect Linux 4.10", n_user="alice")
+        self.assertEqual((prof.kind, data["kind"], data["engine"], data["host"], data["port"]),
+                         ("cisco", "cisco", "openconnect", "vpn.example.com", 443))
+        self.assertEqual((data["authgroup"], data["usergroup"], data["useragent"], data["csd"]),
+                         ("Employees", "employees", "AnyConnect Linux 4.10", False))
+        self.assertEqual(self.win._rows[prof.id].kind.full_text(), "Cisco AnyConnect")
+        tunnelcfg.TunnelConfig.load(prof.config)
+
+    def test_hostscan_switch_and_bad_user_agent(self):
+        w = self.win
+        self.set_type("cisco")
+        w.n_csd.setChecked(True)
+        _prof, data = self.make()
+        self.assertTrue(data["csd"])
+        self.set_type("cisco")
+        w.n_name.setText("X"); w.n_server.setText("vpn.example.com")
+        w.n_traffic.set_value("full", emit=True)
+        w.n_useragent.setText("-bad")
+        w._create_clicked()
+        self.assertIn("user agent", w.f_err_text.text())
+        w.n_useragent.setText("")
+        w.n_auth.set_value("saml", emit=True)
+        w.n_csd.setChecked(True)                           # hidden for single sign-on: not saved
+        w._create_clicked()
+        data = json.loads(Path(self.store.profiles[-1].config).read_text())
+        self.assertEqual((data["auth"], data["csd"]), ("saml", False))
+
+    def test_settings_dialog_edits_the_cisco_fields(self):
+        prof, _ = self.make(n_group="Employees")
+
+        def change(dlg):
+            dlg.group.setText("")
+            dlg.usergroup.setText("/staff/")
+            dlg.useragent.setText("UA 2")
+            dlg.csd.setChecked(True)
+        SettingsDialogTest.edit(self, prof, change)
+        data = json.loads(Path(prof.config).read_text())
+        self.assertEqual((data["authgroup"], data["usergroup"], data["useragent"], data["csd"]),
+                         ("", "staff", "UA 2", True))
+
+    def test_group_chosen_while_signing_in_is_saved(self):
+        prof, _ = self.make()
+        conn = self.win.connections[prof.id]
+        conn.groupChosen.emit("Contractors")
+        self.assertTrue(wait_for(lambda: json.loads(Path(prof.config).read_text())["authgroup"]))
+        self.assertEqual(json.loads(Path(prof.config).read_text())["authgroup"], "Contractors")
+        self.assertIn("[gui] Saved group “Contractors” in the profile", conn.log)
+        conn.groupChosen.emit("Employees")                  # a group is set now: kept
+        app.processEvents()
+        self.assertEqual(json.loads(Path(prof.config).read_text())["authgroup"], "Contractors")
+
+    def test_group_saved_while_the_settings_are_open_is_kept(self):
+        """Review F15: Save writes back only the Cisco fields the user changed."""
+        prof, _ = self.make()
+
+        def change(dlg):
+            self.win._save_group(prof.id, "Employees")    # a sign-in finished meanwhile
+            dlg.useragent.setText("UA 3")
+        SettingsDialogTest.edit(self, prof, change)
+        data = json.loads(Path(prof.config).read_text())
+        self.assertEqual((data["authgroup"], data["useragent"]), ("Employees", "UA 3"))
+
+    def test_pasted_addresses_are_split(self):
+        """Review F16: scheme, port, [IPv6] and a trailing slash are taken apart."""
+        cases = {
+            "https://vpn.example.com": ("vpn.example.com", 443, ""),
+            "https://vpn.example.com/": ("vpn.example.com", 443, ""),
+            "HTTPS://vpn.example.com/employees": ("vpn.example.com", 443, "employees"),
+            "vpn.example.com:8443/employees": ("vpn.example.com", 8443, "employees"),
+            "http://vpn.example.com/employees": ("vpn.example.com", 443, "employees"),
+            "https://[2001:db8::1]/emp": ("2001:db8::1", 443, "emp"),
+            "https://[2001:db8::1]:4443/": ("2001:db8::1", 4443, ""),
+            "2001:db8::1": ("2001:db8::1", 443, ""),
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.win.n_port.setText("443")
+                self.win.n_usergroup.setText("")
+                _prof, data = self.make(text)
+                self.assertEqual((data["host"], data["port"], data["usergroup"]), want)
+
+    def test_conflicting_group_paths_are_reported(self):
+        """Review F17: a path in Server that differs from Group URL path is not dropped."""
+        w = self.win
+        self.set_type("cisco")
+        w.n_name.setText("X")
+        w.n_usergroup.setText("employees")
+        w.n_server.setText("vpn.example.com/contractors")
+        w.n_traffic.set_value("full", emit=True)
+        n = len(self.store.profiles)
+        w._create_clicked()
+        self.assertTrue(w.f_err.isVisibleTo(w))
+        self.assertIn("contractors", w.f_err_text.text())
+        self.assertEqual(len(self.store.profiles), n)
+        w.n_server.setText("vpn.example.com/employees")    # the same path: fine
+        w._create_clicked()
+        self.assertFalse(w.f_err.isVisibleTo(w), w.f_err_text.text())
+        data = json.loads(Path(self.store.profiles[-1].config).read_text())
+        self.assertEqual((data["host"], data["usergroup"]), ("vpn.example.com", "employees"))
+
+    def test_notification_text_is_plain(self):
+        """Review F1: gateway text in a desktop notification cannot carry markup or
+        bidi overrides."""
+        t = mw.notify_text('VPN unavailable: <a href="https://evil/x">click</a>\u202e & more')
+        self.assertNotIn("<a", t)
+        self.assertNotIn("\u202e", t)
+        self.assertIn("&lt;a href=", t)
+        self.assertIn("&amp; more", t)
+
+    def test_environment_warning_and_credits_mention_cisco(self):
+        w = self.win
+        orig = mw.paths.find_openconnect
+        mw.paths.find_openconnect = lambda: None
+        try:
+            self.make()
+            w._check_environment()
+            self.assertIn("Cisco AnyConnect", w.env_text.text())
+        finally:
+            mw.paths.find_openconnect = orig
 
 
 class _FakeConn(QObject):

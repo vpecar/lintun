@@ -1,0 +1,5 @@
+lintun-sso: single sign-on in embedded browser mode
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+lintun-sso: TLS error 1 for 127.0.0.1 sha256=d58b2dda4f583dfc8de7d249bb066226e66c692f8a098f7c4f43b7901fe1dfb9
+lintun-sso: the gateway reported a sign-in error

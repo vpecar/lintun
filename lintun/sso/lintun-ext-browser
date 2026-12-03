@@ -1,0 +1,9 @@
+#!/bin/sh
+# lintun-ext-browser: the --external-browser program Lintun gives
+# "openconnect --authenticate" for password and certificate sign-ins. When the
+# server wants single sign-on in an external browser, openconnect runs this
+# instead of opening the system browser; Lintun sees the line below on
+# openconnect's stderr, stops openconnect and asks to use single sign-on.
+# It never prints its arguments (the sign-in URL).
+printf 'lintun-external-browser: requested\n'
+exit 0

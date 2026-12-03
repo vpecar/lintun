@@ -33,7 +33,7 @@ class Profile:
     remember_username: bool = True
     apply_dns: bool = True
     extra: dict = field(default_factory=dict)
-    kind: str = "openvpn"            # openvpn | fortinet | f5 | fortinet-ipsec (see tunnelcfg)
+    kind: str = "openvpn"            # openvpn | fortinet | f5 | cisco | fortinet-ipsec (see tunnelcfg)
 
     @property
     def config_path(self) -> Path:

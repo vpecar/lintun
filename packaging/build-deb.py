@@ -39,18 +39,22 @@ PLUGIN_DIRS = ("platforms", "platformthemes", "platforminputcontexts", "imagefor
 IMAGE_PLUGINS = ("libqsvg.so", "libqico.so", "libqgif.so")
 MAINTAINER = "Vlad <vlad@minimax-converter.com>"
 
-# What the four VPN kinds need at run time (Ubuntu 24.04 / Mint 22 package names; some are in
-# universe, which Mint enables by default). openconnect: FortiGate SSL VPN and F5 BIG-IP, with the
-# stock vpnc-script our tunnel-script.sh wraps; openfortivpn + ppp: the FortiGate fallback;
-# charon-cmd + plugins (eap-identity is in libcharon-extra-plugins): FortiGate IPsec;
-# ip (iproute2): per-tunnel routes; python3-gi + WebKitGTK: the single sign-on window (lintun-sso).
+# What the five VPN kinds need at run time (Ubuntu 24.04 / Mint 22 package names; some are in
+# universe, which Mint enables by default). openconnect: FortiGate SSL VPN, F5 BIG-IP and Cisco
+# AnyConnect, with the stock vpnc-script our tunnel-script.sh wraps; openfortivpn + ppp: the
+# FortiGate fallback; charon-cmd + plugins (eap-identity is in libcharon-extra-plugins):
+# FortiGate IPsec; ip (iproute2): per-tunnel routes; python3-gi + WebKitGTK: the single sign-on
+# window (lintun-sso); python3-cryptography: lintun-sso's Cisco sign-in (P-256 keys, decrypting
+# the external-browser token); curl + xmlstarlet: openconnect's csd-post.sh, which sends the
+# optional Cisco HostScan report (it needs curl, and xmlstarlet for a complete report).
 # openconnect >= 9.12 rules out Debian 12 (9.01): the package targets Ubuntu 24.04+ / Mint 22+.
 TUNNEL_DEPENDS = ("openconnect (>= 9.12)", "vpnc-scripts", "openfortivpn", "ppp", "charon-cmd",
                   "libstrongswan-standard-plugins", "libcharon-extauth-plugins",
                   "libcharon-extra-plugins", "iproute2", "python3-gi",
-                  "gir1.2-gtk-3.0", "gir1.2-webkit2-4.1", "gir1.2-soup-3.0")
+                  "gir1.2-gtk-3.0", "gir1.2-webkit2-4.1", "gir1.2-soup-3.0",
+                  "python3-cryptography", "curl", "xmlstarlet")
 BASE_DEPENDS = ("python3 (>= 3.10)", "openvpn", "pkexec | policykit-1") + TUNNEL_DEPENDS
-# resolvectl (systemd-resolved) sets the VPN DNS per tunnel for FortiGate / F5. It is only
+# resolvectl (systemd-resolved) sets the VPN DNS per tunnel for FortiGate / F5 / Cisco. It is only
 # recommended: systemd-resolved conflicts with resolvconf, and a hard dependency would make apt
 # remove resolvconf (and change the machine's DNS setup) on systems that use it. Without
 # resolvectl the tunnels still connect; tunnel-script.sh / the helper log that the VPN DNS was
@@ -63,11 +67,26 @@ LIBEXEC_FILES = (("lintun/helper/lintun-helper", "lintun-helper", 0o755),
                  ("lintun/dns-resolved.sh", "dns-resolved.sh", 0o755),
                  ("lintun/tunnel-script.sh", "tunnel-script.sh", 0o755),
                  ("lintun/helper/charon-cmd.conf", "charon-cmd.conf", 0o644))
-# Programs inside the app directory that must stay executable.
-APP_EXECUTABLES = ("bin/lintun", "lintun/sso/lintun-sso")
+# Programs inside the app directory that must stay executable. lintun-ext-browser is the
+# --external-browser marker program openconnect runs during Cisco password sign-ins.
+APP_EXECUTABLES = ("bin/lintun", "lintun/sso/lintun-sso", "lintun/sso/lintun-ext-browser")
 
 # Newest first; dates in RFC 5322 form as Debian changelogs require.
 CHANGELOG = (
+    ("1.2.0", "Thu, 03 Dec 2026 18:00:00 +0000", (
+        "Cisco AnyConnect (ASA / FTD, Cisco Secure Client gateways) through openconnect:"
+        " password, single sign-on (SAML, embedded and external-browser modes) and client"
+        " certificate sign-in, groups and group URLs, second passwords and Duo / challenge"
+        " codes, an optional HostScan report (openconnect's csd-post.sh, which sends a"
+        " generic report) and a custom user agent.",
+        "Cisco load balancing: the tunnel may connect to the cluster member the gateway"
+        " sends, with that member's certificate pinned from the same sign-in.",
+        "Split tunnelling by default for Cisco, like FortiGate and F5.",
+        "openconnect tunnels no longer show \"reconnecting\" after a DTLS dead peer"
+        " detection; clearer messages when the gateway rejects the session or is"
+        " unavailable.",
+        "New dependencies: python3-cryptography, curl and xmlstarlet.",
+        "Not yet tested against a real Cisco ASA or FTD.")),
     ("1.1.0", "Thu, 03 Dec 2026 12:00:00 +0000", (
         "FortiGate SSL VPN (openconnect, or openfortivpn), F5 BIG-IP (openconnect) and"
         " FortiGate IPsec (strongSwan charon-cmd) connections, next to OpenVPN.",
@@ -223,21 +242,23 @@ Description: {tagline}
   - FortiGate SSL VPN (through openconnect, or openfortivpn)
   - F5 BIG-IP (through openconnect)
   - FortiGate IPsec dial-up (through strongSwan charon-cmd)
+  - Cisco AnyConnect / Secure Client gateways (through openconnect)
  .
  It shows live status, traffic and logs, and handles passwords, one-time codes
- (e.g. FortiToken), client certificates and single sign-on (SAML) in its own
- window. For FortiGate, F5 and IPsec it sends only the networks you choose
- through the VPN by default, so several VPNs can be connected at once. It
- applies the VPN's DNS servers (for FortiGate and F5 through systemd-resolved;
- not yet for IPsec) and sits in the system tray.
+ (e.g. FortiToken, Duo), client certificates and single sign-on (SAML) in its
+ own window. For FortiGate, F5, Cisco and IPsec it sends only the networks you
+ choose through the VPN by default, so several VPNs can be connected at once.
+ It applies the VPN's DNS servers (for FortiGate, F5 and Cisco through
+ systemd-resolved; not yet for IPsec) and sits in the system tray.
  .
  Connecting can optionally work without an administrator password through a
  small sanitising helper (off by default).
  .
- Not affiliated with or endorsed by Fortinet, F5 or OpenVPN Inc. FortiGate
- and FortiToken are trademarks of Fortinet, Inc.; F5 and BIG-IP are
- trademarks of F5, Inc.; OpenVPN is a registered trademark of OpenVPN Inc.
- All other trademarks belong to their respective owners.
+ Not affiliated with or endorsed by Fortinet, F5, Cisco or OpenVPN Inc.
+ FortiGate and FortiToken are trademarks of Fortinet, Inc.; F5 and BIG-IP are
+ trademarks of F5, Inc.; Cisco, AnyConnect and Cisco Secure Client are
+ trademarks of Cisco Systems, Inc.; OpenVPN is a registered trademark of
+ OpenVPN Inc. All other trademarks belong to their respective owners.
 """
 
 POSTINST = """#!/bin/sh
@@ -308,7 +329,8 @@ def changelog_text() -> str:
     for version, date, items in CHANGELOG:
         out.append(f"lintun ({version}) stable; urgency=medium\n\n")
         for item in items:
-            out.append("  * " + "\n    ".join(textwrap.wrap(item, 74)) + "\n")
+            lines = textwrap.wrap(item, 74, break_on_hyphens=False)
+            out.append("  * " + "\n    ".join(lines) + "\n")
         out.append(f"\n -- {MAINTAINER}  {date}\n\n")
     return "".join(out).rstrip("\n") + "\n"
 

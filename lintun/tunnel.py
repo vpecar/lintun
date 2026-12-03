@@ -1,4 +1,4 @@
-"""A FortiGate SSL VPN, F5 BIG-IP or FortiGate IPsec connection.
+"""A FortiGate SSL VPN, F5 BIG-IP, Cisco AnyConnect or FortiGate IPsec connection.
 
 Same interface as connection.Connection (the OpenVPN connection), so the main
 window treats both alike. The flow:
@@ -36,8 +36,8 @@ from .connection import (CONNECTED, CONNECTING, DISCONNECTED, DISCONNECTING, MAX
                          RECONNECTING, REATTACH_TIMEOUT, STARTING, STOP_TIMEOUT_MS, _pid_alive,
                          device_with_address)
 from .profiles import Profile, _write_psk
-from .tunnelcfg import (KINDS, PIN_RE, SHA256_RE, TunnelConfig, _text_ok, has_ctl, host_for_url,
-                        secret_ok)
+from .tunnelcfg import (CISCO_COOKIE_RE, KINDS, PIN_RE, SHA256_RE, TunnelConfig, _text_ok, cisco_cookie,
+                        has_ctl, host_for_url, secret_ok, valid_host)
 
 MAX_SECRETS_LINE = 64 * 1024
 MAX_PROTO_LINE = 64 * 1024
@@ -47,8 +47,14 @@ HELPER_COMM = "lintun-helper"
 COOKIE_RES = {
     "fortinet": re.compile(r"^SVPNCOOKIE=[\x21-\x3a\x3c-\x7e]{1,4000}\Z"),
     "f5": re.compile(r"^MRHSession=[^;\s]+(; F5_ST=[^;\s]+)?\Z"),
+    "cisco": CISCO_COOKIE_RE,
 }
 RESOLVE_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}:[0-9a-fA-F:.]{2,45}\Z")
+# Where a Cisco session continues (the helper's CISCO_URL_RE): https://host[:port]/
+CISCO_URL_RE = re.compile(r"^https://(?:\[([0-9A-Fa-f:.]{2,45})\]|([A-Za-z0-9.-]{1,253}))"
+                          r"(?::([0-9]{1,5}))?/\Z")
+MAX_SSO_GROUP_RUNS = 3
+WAIT_SECOND_FACTOR = "Waiting for the server (approve the sign-in on your phone if asked)…"
 PACKAGES = {"openconnect": "openconnect", "openfortivpn": "openfortivpn",
             "charon-cmd": "charon-cmd libcharon-extra-plugins"}
 
@@ -89,6 +95,15 @@ class CertInfo:
     session: int = 0
 
 
+def same_host(a: str, b: str) -> bool:
+    """Same server name (case-insensitive) or the same IP address."""
+    a, b = (a or "").strip("[]"), (b or "").strip("[]")
+    try:
+        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return a.lower() == b.lower()
+
+
 def _first_line(text: str) -> str:
     return (text or "").strip().splitlines()[0] if (text or "").strip() else ""
 
@@ -106,6 +121,7 @@ class TunnelConnection(QObject):
     authFailed = Signal(str)                   # "auth" (password) or "cookie" (sign-in session)
     formRequested = Signal(object)             # AuthForm -> answer_form()
     certRequested = Signal(object)             # CertInfo -> answer_cert()
+    groupChosen = Signal(str)                  # Cisco: group picked during sign-in; the profile has none
     _fetchDone = Signal(int, object, str)      # session, DER or None, error (worker thread)
 
     def __init__(self, profile: Profile, parent=None):
@@ -227,7 +243,9 @@ class TunnelConnection(QObject):
             elif cfg.auth == "password":
                 self._ask_upfront()
             else:
-                self._start_ocauth("", "")
+                # A certificate group may ask for a user name (and password) too.
+                self._start_ocauth(self.profile.username or
+                                   (cfg.username if self.profile.remember_username else ""), "")
         elif cfg.engine == "openfortivpn":
             if cfg.auth == "saml":
                 self._start_sso()
@@ -294,12 +312,19 @@ class TunnelConnection(QObject):
             self._sock.disconnectFromServer()
         self._popen = None            # Popen objects never kill on garbage collection
 
+    def add_log(self, line: str):
+        """A line from the main window for this connection's log (e.g. a saved setting)."""
+        self._append_log(line)
+
     def answer_form(self, form: AuthForm, values: dict | None):
         """Answer a formRequested. None cancels (and disconnects)."""
         if not self.busy or form.session != self.session:
             return
         if form.purpose == "ocauth":
             if self._auth is not None:
+                if values is not None and form.title == "Two-factor authentication":
+                    # Nothing is printed while e.g. a Duo push waits for the phone.
+                    self._set_state(STARTING, WAIT_SECOND_FACTOR)
                 self._auth.answer_form(values)
             return
         if values is None:
@@ -324,6 +349,15 @@ class TunnelConnection(QObject):
             return
         if form.purpose == "upfront":
             self._answer_upfront(form, values)
+        elif form.purpose == "ssogroup":
+            group = values.get("group", "")
+            if not isinstance(group, str) or not group or has_ctl(group) or len(group) > 256 \
+                    or group.startswith("-"):
+                form.error = "Choose a group."
+                return self._emit_form(form, "ssogroup")
+            self._sso_group = group
+            self._append_log(f"[gui] Signing in with the group “{group}”")
+            self._start_sso()
 
     def answer_cert(self, info: CertInfo, trust: bool):
         """Answer a certRequested. Trusting stores the pin/fingerprint in tunnel.json."""
@@ -417,6 +451,11 @@ class TunnelConnection(QObject):
         self._cert_emitted = False
         self._auth_failed_sent = False
         self._sso_sandbox = True
+        self._sso_group = ""          # Cisco: group chosen in Lintun's group list (single sign-on)
+        self._sso_group_runs = 0
+        # Certificates of other servers (members of a Cisco ASA cluster) the user trusted
+        # for this connection only: (host, sha256, pin). The profile pins its own server.
+        self._session_certs: list = []
         self._session_user = ""       # user name typed in the sign-in form (openfortivpn, charon-cmd)
         self._forget_user = False     # "Remember username" off: keep it on disk only while needed
         self._sigterm_sent = False
@@ -526,7 +565,8 @@ class TunnelConnection(QObject):
     def _start_ocauth(self, user: str, password: str):
         from .ocauth import OcAuth          # imported lazily: ocauth imports this module
         auth = OcAuth(self.profile, self.config, username=user, password=password, parent=self,
-                      program=paths.find_openconnect())
+                      program=paths.find_openconnect(),
+                      extra_pins=[pin for _h, _s, pin in self._session_certs if pin])
         session = self.session
         auth.formRequested.connect(lambda f, s=session: s == self.session and self._emit_form(f, "ocauth"))
         auth.certRequested.connect(lambda i, s=session: s == self.session and self._emit_cert(i, "ocauth"))
@@ -545,18 +585,36 @@ class TunnelConnection(QObject):
             return self._finish("Sign-in cancelled")
         cfg = self.config
         cookie = result.get("cookie", "")
-        if not COOKIE_RES[cfg.kind].match(cookie):
+        if cfg.kind == "cisco":
+            try:
+                cookie = cisco_cookie(cookie)     # the value itself is never shown or logged
+            except ValueError:
+                cookie = ""
+        if not cookie or not COOKIE_RES[cfg.kind].match(cookie):
             return self._fail("The server sent a sign-in session in an unexpected format.")
         pin = result.get("fingerprint", "")
         if not PIN_RE.match(pin):
             return self._fail("openconnect did not report the server certificate.")
         url = result.get("connect_url", "")
-        if not self._url_ok(url):
+        if cfg.kind == "cisco":
+            host = self._cisco_url_host(url)
+            if host is None:
+                return self._fail(f"The sign-in returned a connection address that is not valid "
+                                  f"({url[:100]}).")
+        elif not self._url_ok(url):
             return self._fail(f"The server moved the connection to another address ({url}). "
                               "Change the server address in the profile settings.")
+        else:
+            host = cfg.host
         self._secrets = {"cookie": cookie, "servercert": pin, "connect_url": url}
-        if RESOLVE_RE.match(result.get("resolve", "")):
-            self._secrets["resolve"] = result["resolve"]
+        resolve = result.get("resolve", "")
+        # "host:address" of the server signed in to (Cisco: maybe another cluster member).
+        if RESOLVE_RE.match(resolve) and (cfg.kind != "cisco"
+                                          or resolve.split(":", 1)[0].lower() == host.lower()):
+            self._secrets["resolve"] = resolve
+        group = result.get("authgroup", "")
+        if cfg.kind == "cisco" and isinstance(group, str) and group and not cfg.authgroup:
+            self.groupChosen.emit(group)
         self._start_helper()
 
     def _on_auth_failed(self, code: str, message: str):
@@ -566,6 +624,22 @@ class TunnelConnection(QObject):
         if code == "auth":
             self._emit_auth_failed("auth")
         self._fail(message)
+
+    def _cisco_url_host(self, url: str) -> str | None:
+        """The host of a Cisco CONNECT_URL "https://host[:port]/", or None if it is not one.
+        An ASA cluster may finish the sign-in on another member (load balancing): any
+        valid server is accepted, the tunnel then goes there with the certificate pin
+        of that sign-in (the helper checks the same)."""
+        m = CISCO_URL_RE.match(url or "") if len(url or "") <= 300 else None
+        if not m:
+            return None
+        host = m.group(1) or m.group(2)
+        if (m.group(1) and ":" not in host) or not valid_host(host) \
+                or (m.group(3) and not 1 <= int(m.group(3)) <= 65535):
+            return None
+        if host.lower() != self.config.host.lower():
+            self._append_log(f"[gui] The sign-in continues on {host} (load balancing)")
+        return host
 
     def _url_ok(self, url: str) -> bool:
         base = f"https://{host_for_url(self.config.host)}"
@@ -584,18 +658,29 @@ class TunnelConnection(QObject):
         if not prog.is_file():
             return self._fail("The single sign-on window program is missing. Reinstall Lintun.")
         base = self._base_url()
-        args = {"kind": cfg.kind, "cookie_origin": base, "profile": self.profile.id,
+        args = {"kind": cfg.kind, "profile": self.profile.id,
                 "title": f"Sign in to {self.profile.name}", "timeout": SSO_TIMEOUT,
                 "sandbox": self._sso_sandbox}
         if cfg.kind == "fortinet":
             url = base + "remote/saml/start?redirect=1"
             if cfg.realm:
                 url += "&realm=" + cfg.realm           # realm is [A-Za-z0-9._~-]: no escaping needed
-            args.update(url=url, cookies=["SVPNCOOKIE"], url_regex=r"/sslvpn/portal(/|\.html)")
+            args.update(url=url, cookie_origin=base, cookies=["SVPNCOOKIE"],
+                        url_regex=r"/sslvpn/portal(/|\.html)")
+        elif cfg.kind == "f5":
+            args.update(url=base, cookie_origin=base, cookies=["MRHSession", "F5_ST"])
+        elif cfg.kind == "cisco":
+            # lintun-sso speaks the AnyConnect sign-in protocol itself and opens the
+            # identity provider's page; usergroup is [A-Za-z0-9._~-]: no escaping needed.
+            args.update(url=base + cfg.usergroup, authgroup=self._sso_group or cfg.authgroup,
+                        user_agent=cfg.useragent or None)
         else:
-            args.update(url=base, cookies=["MRHSession", "F5_ST"])
+            return self._fail(f"Single sign-on is not available for {cfg.label}.")
         if cfg.trusted_cert:
             args["pin_sha256"] = cfg.trusted_cert
+        extra = [sha for _h, sha, _p in self._session_certs if sha and sha != cfg.trusted_cert]
+        if extra:
+            args["pins"] = list(dict.fromkeys(extra))
         proc = QProcess(self)
         session = self.session
         proc.readyReadStandardError.connect(lambda p=proc: self._on_sso_stderr(p))
@@ -658,20 +743,65 @@ class TunnelConnection(QObject):
             8: "The single sign-on window needs the packages python3-gi and gir1.2-webkit2-4.1 "
                "(try: sudo apt install python3-gi gir1.2-webkit2-4.1).",
         }
+        if code == 7 and self.config.kind == "cisco":
+            return self._cisco_sso_error(result)
+        if code == 8 and (result.get("package") == "python3-cryptography" or
+                          "cryptography" in str(result.get("message") or "")):
+            return self._fail("Cisco single sign-on needs the package python3-cryptography "
+                              "(try: sudo apt install python3-cryptography).")
         if code == 7:
             self._emit_auth_failed("auth")
         detail = result.get("message") if isinstance(result.get("message"), str) else ""
         msg = messages.get(code, f"The single sign-on window failed (exit code {code}).")
         self._fail(msg + (f"\n{detail[:300]}" if detail and code == 7 else ""))
 
+    def _cisco_sso_error(self, result: dict):
+        """lintun-sso exit 7 for Cisco: what the gateway answered instead of a session."""
+        error = result.get("error")
+        detail = result.get("message") if isinstance(result.get("message"), str) else ""
+        detail = _first_line(detail)[:300]
+        if error == "group":
+            groups = result.get("groups")
+            groups = [g for g in groups if isinstance(g, str) and g and len(g) <= 256 and not has_ctl(g)
+                      and not g.startswith("-")][:200] if isinstance(groups, list) else []
+            self._sso_group_runs += 1
+            if not groups or self._sso_group_runs > MAX_SSO_GROUP_RUNS:
+                return self._fail("The server asks for a group, but did not list any Lintun can use."
+                                  + (f"\n{detail}" if detail else ""))
+            current = self._sso_group or self.config.authgroup
+            form = AuthForm(f"Sign in to {self.profile.name}",
+                            f"{self.config.label} · {self.config.host}\nChoose your group.",
+                            [AuthField("group", "Group", "select",
+                                       current if current in groups else groups[0], groups)],
+                            submit="Continue", error=detail, remember_username=False)
+            self._set_state(STARTING, "Waiting for you to choose a group…")
+            return self._emit_form(form, "ssogroup")
+        messages = {
+            "not-sso": "This group signs in with a password. Set Sign-in to “Password”.",
+            "hostscan": "This server requires a HostScan report, which Lintun cannot send with "
+                        "single sign-on.",
+            "client-cert": "This group needs a client certificate. Set Sign-in to “Certificate”.",
+            "network": "The server could not be reached.",
+            "protocol": "The server answered the sign-in in a way Lintun does not understand.",
+        }
+        if error in messages:
+            return self._fail(messages[error] + (f"\n{detail}" if detail and error in
+                                                 ("network", "protocol") else ""))
+        self._emit_auth_failed("auth")         # "denied" (or unknown): the sign-in was refused
+        self._fail("The server did not accept the single sign-on." + (f"\n{detail}" if detail else ""))
+
     def _sso_done(self, result: dict):
         cfg = self.config
         cookies = result["cookies"]
+        if cfg.kind == "cisco":
+            return self._cisco_sso_done(result)
         if cfg.kind == "fortinet":
             cookie = "SVPNCOOKIE=" + str(cookies.get("SVPNCOOKIE", ""))
-        else:
+        elif cfg.kind == "f5":
             cookie = f"MRHSession={cookies.get('MRHSession', '')}; F5_ST={cookies.get('F5_ST', '')}"
-        if not COOKIE_RES[cfg.kind].match(cookie):
+        else:
+            cookie = ""
+        if not cookie or not COOKIE_RES[cfg.kind].match(cookie):
             return self._fail("The single sign-on returned an invalid sign-in session.")
         self._secrets = {"cookie": cookie}
         if cfg.engine != "openconnect":
@@ -691,14 +821,64 @@ class TunnelConnection(QObject):
         self._append_log("[gui] Checking the server certificate")
         self._fetch_cert()
 
+    def _cisco_sso_done(self, result: dict):
+        """Session of a Cisco single sign-on: the STRAP key and the session token from
+        lintun-sso, the server it ended on and that server's certificate."""
+        cfg = self.config
+        cookies = result["cookies"]
+        token, key = cookies.get("webvpn"), cookies.get("openconnect_strapkey") or ""
+        host, port = result.get("host"), result.get("port")
+        try:
+            if not isinstance(token, str) or not isinstance(key, str):
+                raise ValueError
+            cookie = cisco_cookie((f"openconnect_strapkey={key}; " if key else "") + f"webvpn={token}")
+        except ValueError:
+            return self._fail("The single sign-on returned an invalid sign-in session.")
+        if host is None and port is None:
+            host, port = cfg.host, cfg.port
+        if not isinstance(host, str) or isinstance(port, bool) or not isinstance(port, int) \
+                or not 1 <= port <= 65535:
+            return self._fail("The single sign-on did not say which server it signed in to.")
+        url = f"https://{host_for_url(host)}{'' if port == 443 else f':{port}'}/"
+        host = self._cisco_url_host(url)
+        if host is None:
+            return self._fail(f"The single sign-on ended on an address that is not valid ({url[:100]}).")
+        self._secrets = {"cookie": cookie, "connect_url": url}
+        group = self._sso_group
+        if group and not cfg.authgroup:
+            self.groupChosen.emit(group)
+        der = self._b64(result.get("cert"))
+        if der:
+            try:
+                self._secrets["servercert"] = certpin.spki_pin_from_der(der)
+                return self._start_helper()
+            except ValueError:
+                pass
+        if host.lower() != cfg.host.lower():
+            return self._fail("The single sign-on moved to another server, but did not return its "
+                              "certificate.")
+        if cfg.servercert:
+            self._secrets["servercert"] = cfg.servercert
+            return self._start_helper()
+        self._append_log("[gui] Checking the server certificate")
+        self._fetch_cert()
+
     def _sso_tls(self, result: dict):
         cfg = self.config
         host = str(result.get("host") or "")
         sha = str(result.get("sha256") or "").lower()
-        # lintun-sso reports urlsplit().hostname, which is lower case.
-        if host.lower() != cfg.host.lower() or not SHA256_RE.match(sha):
+        # lintun-sso reports urlsplit().hostname, which is lower case. A Cisco sign-in may
+        # be sent on to another member of an ASA cluster: the certificate of such a gateway
+        # (role "gateway") may be trusted too, never that of an identity provider's page.
+        other_ok = cfg.kind == "cisco" and valid_host(host) and result.get("role") == "gateway"
+        if (not same_host(host, cfg.host) and not other_ok) or not SHA256_RE.match(sha):
             return self._fail(f"The sign-in page at {host or 'an unknown server'} has an invalid "
                               "security certificate.")
+        if any(sha == s for _h, s, _p in self._session_certs) or \
+                (sha == cfg.trusted_cert and same_host(host, cfg.host)):
+            # Already trusted, yet refused again: asking once more would never end.
+            return self._fail(f"The certificate of {host} was trusted, but the sign-in still "
+                              "fails with it.")
         der = self._b64(result.get("cert"))
         pin = ""
         if der and certpin.sha256_hex(der) == sha:
@@ -772,6 +952,16 @@ class TunnelConnection(QObject):
             proc.finished.connect(proc.deleteLater)
 
     def _store_cert(self, info: CertInfo):
+        cfg = self.config
+        if cfg is not None and info.host and not same_host(info.host, cfg.host):
+            # Another server (a member of an ASA cluster): trusted for this connection only,
+            # the profile's pin stays the one of its own server.
+            self._session_certs.append((info.host,
+                                        info.sha256 if SHA256_RE.match(info.sha256 or "") else "",
+                                        info.pin if PIN_RE.match(info.pin or "") else ""))
+            self._append_log(f"[gui] The certificate of {info.host} is trusted for this "
+                             "connection only")
+            return
         changes = {}
         if info.pin and PIN_RE.match(info.pin):
             changes["servercert"] = info.pin

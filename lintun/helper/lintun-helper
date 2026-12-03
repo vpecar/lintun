@@ -17,9 +17,9 @@ anything as root other than a *sanitised* OpenVPN client:
   built here from fixed paths under /run/lintun/<uid>/, which is
   root-owned, so the caller cannot redirect any root write via symlinks.
 
-It also supervises the other VPN kinds (FortiGate SSL VPN and F5 BIG-IP through
-openconnect, FortiGate SSL VPN through openfortivpn, FortiGate IPsec through
-charon-cmd): see the "tunnels" section below. There the command line is built
+It also supervises the other VPN kinds (FortiGate SSL VPN, F5 BIG-IP and Cisco
+AnyConnect through openconnect, FortiGate SSL VPN through openfortivpn, FortiGate
+IPsec through charon-cmd): see the "tunnels" section below. There the command line is built
 entirely here from a validated tunnel.json; the caller only supplies secrets on
 stdin and never chooses programs, scripts, files, interface names or options.
 
@@ -487,8 +487,8 @@ def cmd_stop(pw, pid_id: str):
 
 
 # ================================================================ tunnels
-# "lintun-helper tunnel <id> <tunnel.json>": FortiGate SSL VPN / F5 BIG-IP through
-# openconnect, FortiGate SSL VPN through openfortivpn, FortiGate IPsec through charon-cmd.
+# "lintun-helper tunnel <id> <tunnel.json>": FortiGate SSL VPN / F5 BIG-IP / Cisco
+# AnyConnect through openconnect, FortiGate SSL VPN through openfortivpn, FortiGate IPsec through charon-cmd.
 #
 # Unlike "connect", the helper does not exec the VPN program. It stays alive as its
 # supervisor (the direct child of pkexec) and
@@ -529,10 +529,15 @@ TOOL_PATHS = {"ip": ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"),
               "resolvectl": ("/usr/bin/resolvectl",)}
 IF_PREFIX = {"openconnect": "tunlc", "openfortivpn": "tunlf"}
 KIND_ENGINES = {"fortinet": ("openconnect", "openfortivpn"), "f5": ("openconnect",),
-                "fortinet-ipsec": ("charon-cmd",)}
+                "cisco": ("openconnect",), "fortinet-ipsec": ("charon-cmd",)}
+# openconnect --protocol for each kind it runs (explicit: no kind falls through to another).
+OC_PROTOCOLS = {"fortinet": "fortinet", "f5": "f5", "cisco": "anyconnect"}
 AUTHS = ("password", "saml", "cert")
 TUNNEL_KEYS = {"version", "kind", "host", "port", "engine", "auth", "otp", "username", "realm",
                "servercert", "trusted_cert", "client_cert", "client_key", "routing", "dns", "ipsec"}
+# Only in Cisco AnyConnect profiles (any other kind: unknown keys, so an older helper and a
+# newer GUI never disagree about what a fortinet/f5 profile means).
+CISCO_KEYS = {"authgroup", "usergroup", "useragent", "csd"}
 IPSEC_KEYS = {"profile", "identity", "remote_identity", "ike_proposal", "esp_proposal"}
 IPSEC_PROFILES = ("ikev1-xauth-psk-am", "ikev1-xauth-psk", "ikev2-eap")
 DEFAULT_IKE_PROPOSAL = "aes256-aes128-sha256-sha1-modp2048-modp1536-modp1024"
@@ -557,11 +562,18 @@ HOST_RE = re.compile(r"(?!-)[A-Za-z0-9.-]{1,253}")
 PIN_RE = re.compile(r"pin-sha256:[A-Za-z0-9+/]{43}=")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 REALM_RE = re.compile(r"[A-Za-z0-9._~-]{0,64}")
+USERGROUP_RE = REALM_RE                            # the path of a group URL, without "/"
+USERAGENT_RE = re.compile(r"[\x20-\x7e]{1,128}")
 PROPOSAL_RE = re.compile(r"[a-z0-9_-]{1,200}")
 RESOLVE_RE = re.compile(r"([A-Za-z0-9.-]{1,253}):([0-9a-fA-F:.]{2,45})")
 COOKIE_CHARS = r"[\x21-\x3a\x3c-\x7e]"            # printable ASCII without ";" and space
 FORTI_COOKIE_RE = re.compile(rf"SVPNCOOKIE={COOKIE_CHARS}{{1,4000}}")
 F5_COOKIE_RE = re.compile(rf"MRHSession={COOKIE_CHARS}{{1,2000}}(; F5_ST={COOKIE_CHARS}{{1,1000}})?")
+# openconnect --authenticate prints "openconnect_strapkey=<SEC1 DER key, base64>; webvpn=<token>"
+# (lintun-sso builds the same); the strapkey part is optional. Same regex as the GUI's.
+CISCO_COOKIE_RE = re.compile(
+    rf"(?:openconnect_strapkey=[A-Za-z0-9+/]{{20,600}}={{0,2}}; )?webvpn={COOKIE_CHARS}{{1,3000}}")
+MAX_COOKIE = 4000                                  # openconnect reads at most 4096 bytes of stdin
 IFNAME_RE = re.compile(r"tunl[cf][0-9]{2}")
 LINK_RE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
 DOMAIN_RE = re.compile(r"(?![-.])[A-Za-z0-9.-]{1,253}")
@@ -639,7 +651,7 @@ def validate_tunnel(raw, files=None) -> dict:
     their contents. Raises TunnelError with a user-readable message."""
     if not isinstance(raw, dict):
         raise TunnelError("The connection settings are not a JSON object.")
-    unknown = set(raw) - TUNNEL_KEYS
+    unknown = set(raw) - TUNNEL_KEYS - (CISCO_KEYS if raw.get("kind") == "cisco" else set())
     if unknown:
         raise TunnelError("Unknown setting(s): " + ", ".join(sorted(map(str, unknown)))[:200])
     if raw.get("version") != TUNNEL_VERSION or type(raw.get("version")) is not int:
@@ -678,6 +690,8 @@ def validate_tunnel(raw, files=None) -> dict:
     if not isinstance(realm, str) or not REALM_RE.fullmatch(realm) or (realm and kind != "fortinet"):
         raise TunnelError("The realm is not valid.")
     c["realm"] = realm
+    if kind == "cisco":
+        c.update(validate_cisco(raw, auth))
     sc = raw.get("servercert", "")
     if not isinstance(sc, str) or (sc and not PIN_RE.fullmatch(sc)):
         raise TunnelError("The saved server certificate pin is not valid.")
@@ -734,6 +748,28 @@ def validate_tunnel(raw, files=None) -> dict:
     return c
 
 
+def validate_cisco(raw: dict, auth: str) -> dict:
+    """The Cisco AnyConnect keys. Only the sign-in (as the user) uses authgroup, usergroup
+    and csd; the root step checks them anyway so both sides accept the same files."""
+    c = {"authgroup": _ident(raw.get("authgroup", ""), "group")}
+    ug = raw.get("usergroup", "")
+    if not isinstance(ug, str) or not USERGROUP_RE.fullmatch(ug) or ug in (".", ".."):
+        raise TunnelError("The group URL path is not valid.")
+    c["usergroup"] = ug
+    ua = raw.get("useragent", "")
+    if not isinstance(ua, str) or (ua and (not USERAGENT_RE.fullmatch(ua) or ua.startswith("-")
+                                           or ua != ua.strip(" "))):
+        raise TunnelError("The user agent is not valid.")
+    c["useragent"] = ua
+    csd = raw.get("csd", False)
+    if type(csd) is not bool:
+        raise TunnelError("'csd' must be true or false.")
+    if csd and auth == "saml":
+        raise TunnelError("A HostScan report cannot be sent with single sign-on.")
+    c["csd"] = csd
+    return c
+
+
 def validate_secrets(obj) -> dict:
     """The stdin JSON: known keys only, short strings without control characters."""
     if not isinstance(obj, dict):
@@ -783,10 +819,16 @@ def engine_cookie(cfg: dict, secrets: dict) -> str:
     v = secrets.get("cookie", "")
     if not v:
         return ""
+    if cfg["kind"] == "cisco":
+        if len(v) > MAX_COOKIE or not CISCO_COOKIE_RE.fullmatch(v):
+            raise TunnelError("The Cisco session cookie is not valid.", "cookie")
+        return v
     if cfg["kind"] == "f5":
         if not F5_COOKIE_RE.fullmatch(v):
             raise TunnelError("The F5 session cookie is not valid.", "cookie")
         return v
+    if cfg["kind"] != "fortinet" or v.startswith(("webvpn=", "openconnect_strapkey=", "MRHSession=")):
+        raise TunnelError("The FortiGate session cookie is not valid.", "cookie")
     if not v.startswith("SVPNCOOKIE="):
         v = "SVPNCOOKIE=" + v
     if not FORTI_COOKIE_RE.fullmatch(v):
@@ -798,8 +840,42 @@ def _url_host(host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
+CISCO_URL_RE = re.compile(r"https://(?:\[([0-9A-Fa-f:.]{2,45})\]|([A-Za-z0-9.-]{1,253}))"
+                          r"(?::([0-9]{1,5}))?/", re.I)
+
+
+def _same_host(a: str, b: str) -> bool:
+    if valid_ip(a) and valid_ip(b):
+        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    return a.lower() == b.lower()
+
+
+def cisco_connect(cfg: dict, secrets: dict) -> tuple:
+    """(url, host) to connect a Cisco tunnel to. An ASA cluster may finish the sign-in
+    on another member (load balancing): CONNECT_URL then names that host, which is
+    accepted when it is a valid server name or address, the path is just "/" (the
+    group URL path only matters for the sign-in) and the sign-in also returned that
+    server's certificate pin, so the tunnel goes only to the server the user signed in to."""
+    url = secrets.get("connect_url", "")
+    if not url:
+        port = "" if cfg["port"] == 443 else f":{cfg['port']}"
+        return f"https://{_url_host(cfg['host'])}{port}/", cfg["host"]
+    m = CISCO_URL_RE.fullmatch(url) if len(url) <= 300 else None
+    host = m and (m.group(1) or m.group(2))
+    if not m or not (valid_ip(host, 6) if m.group(1) else valid_host(host)) or \
+            (m.group(3) and not 1 <= int(m.group(3)) <= 65535):
+        raise TunnelError("The sign-in returned a connection address that is not valid.")
+    if not _same_host(host, cfg["host"]) and not PIN_RE.fullmatch(secrets.get("servercert", "")):
+        raise TunnelError("The sign-in moved to another server, but did not return its certificate.",
+                          "cert")
+    return url, host
+
+
 def connect_url(cfg: dict, secrets: dict) -> str:
-    """CONNECT_URL from openconnect --authenticate, accepted only for the configured host."""
+    """CONNECT_URL from openconnect --authenticate, accepted only for the configured host
+    (Cisco: see cisco_connect)."""
+    if cfg["kind"] == "cisco":
+        return cisco_connect(cfg, secrets)[0]
     url = secrets.get("connect_url", "")
     if not url:
         port = "" if cfg["port"] == 443 else f":{cfg['port']}"
@@ -816,7 +892,8 @@ def resolve_arg(cfg: dict, secrets: dict) -> str:
     if not v:
         return ""
     m = RESOLVE_RE.fullmatch(v)
-    if not m or m.group(1).lower() != cfg["host"].lower():
+    host = cisco_connect(cfg, secrets)[1] if cfg["kind"] == "cisco" else cfg["host"]
+    if not m or m.group(1).lower() != host.lower():
         raise TunnelError("Malformed sign-in data (resolve).")
     try:
         ipaddress.ip_address(m.group(2))
@@ -839,8 +916,7 @@ def needs_ipv6(cfg: dict) -> bool:
 # ---------------------------------------------------------------- engine command lines
 def openconnect_argv(binary: str, cfg: dict, secrets: dict, dev: str, script: str,
                      cert_paths=None) -> list:
-    args = [binary, f"--protocol={'f5' if cfg['kind'] == 'f5' else 'fortinet'}",
-            "--non-inter", "--cookie-on-stdin"]
+    args = [binary, f"--protocol={OC_PROTOCOLS[cfg['kind']]}", "--non-inter", "--cookie-on-stdin"]
     pin = servercert_arg(cfg, secrets)
     if pin:
         args += ["--servercert", pin]
@@ -849,6 +925,8 @@ def openconnect_argv(binary: str, cfg: dict, secrets: dict, dev: str, script: st
         args += ["--resolve", res]
     if cert_paths:
         args += ["-c", cert_paths[0]] + (["-k", cert_paths[1]] if cert_paths[1] else [])
+    if cfg["kind"] == "cisco" and cfg["useragent"]:
+        args.append(f"--useragent={cfg['useragent']}")
     args += ["-i", dev, "--script", script]
     if cfg["routing"]["mode"] == "split" and not needs_ipv6(cfg):
         args.append("--disable-ipv6")
@@ -1245,6 +1323,7 @@ class Engine:
 
     def __init__(self, sup):
         self.sup, self.cfg, self.secrets = sup, sup.cfg, sup.secrets
+        self.target_host = self.cfg["host"]     # the server the tunnel goes to
         self.used = set()           # secrets already given to a prompt (each only once)
         self.up = False
 
@@ -1364,7 +1443,23 @@ class OpenconnectEngine(Engine):
     stop_signal = signal.SIGINT                 # logs the session off, runs the disconnect script
 
     MARKER = re.compile(r"lintun-tunnel-script: (configured|reconnected) dev=(\S*) ip=(\S*) ip6=(\S*)")
+    # (regex, code, message): "{0}" in the message is the regex's first group (text the
+    # gateway sent, at most 200 printable characters). "cookie" messages may be replaced
+    # by the kind's own (COOKIE_MESSAGES). The first matching entry is used.
     FATAL = (
+        (re.compile(r"Got inappropriate HTTP CONNECT response: HTTP/1\.1 401"), "cookie",
+         "The gateway rejected the sign-in session. Please sign in again."),
+        (re.compile(r"Got inappropriate HTTP CONNECT response: (.{0,200})"), "engine",
+         "The gateway refused the connection ({0})."),
+        (re.compile(r"VPN service unavailable; reason: (.{0,200})"), "engine",
+         "The VPN service is unavailable: {0}"),
+        (re.compile(r"No MTU received\. Aborting"), "engine",
+         "The gateway did not send the tunnel settings (no MTU)."),
+        (re.compile(r"Reconnect gave different (?:Legacy IP|IPv6) (?:address|netmask)"), "engine",
+         "After reconnecting, the gateway gave this computer a different address. "
+         "Please connect again."),
+        (re.compile(r"Received server disconnect: [0-9a-f]{2} '(.{0,200})'"), "engine",
+         "The gateway ended the session: {0}"),
         (re.compile(r"Cookie was rejected by server; exiting\."), "cookie",
          "The gateway rejected the sign-in session. Please sign in again."),
         (re.compile(r"Cookie is no longer valid, ending session"), "cookie",
@@ -1378,6 +1473,11 @@ class OpenconnectEngine(Engine):
          "engine", "Could not create the tunnel interface."),
         (re.compile(r"Unrecoverable I/O error; exiting\."), "engine", "The connection to the gateway failed."),
     )
+    COOKIE_MESSAGES = {"cisco": "The Cisco session is no longer valid. Please sign in again."}
+    # Fatal only while connecting: during a reconnect openconnect keeps retrying after
+    # these (until "Reconnect failed"), so then they are only remembered for the exit.
+    STARTUP_ONLY = ("Got inappropriate HTTP CONNECT response: (", "VPN service unavailable",
+                    "No MTU received")
 
     def __init__(self, sup):
         super().__init__(sup)
@@ -1386,11 +1486,14 @@ class OpenconnectEngine(Engine):
         self.ssl_failed = False
         self.configured_at = None
         self.exit_reason = ""
+        self.retry_reason = ""                  # gateway reason seen while reconnecting
 
     def prepare(self):
         cookie = engine_cookie(self.cfg, self.secrets)
         if not cookie:
             raise TunnelError("Sign-in did not produce a session; please sign in again.", "cookie")
+        if self.cfg["kind"] == "cisco":         # an ASA cluster may move the tunnel to a member
+            self.target_host = cisco_connect(self.cfg, self.secrets)[1]
         dev = self.sup.alloc_if("tunlc")
         script = shlex.quote(aux_path("tunnel-script.sh"))   # openconnect runs it via sh -c
         fds, paths = self.sup.client_memfds(skip_encrypted=True)
@@ -1407,7 +1510,8 @@ class OpenconnectEngine(Engine):
             if dev != sup.ifname:
                 return
             self.up = True
-            sup.set_state("connected", f"Connected to {self.cfg['host']}",
+            self.retry_reason = ""
+            sup.set_state("connected", f"Connected to {self.target_host}",
                           dev=dev, ip=ip if valid_ip(ip, 4) else sup.state["ip"],
                           ip6=ip6.split("/")[0] if valid_ip(ip6.split("/")[0], 6) else "")
             return
@@ -1415,24 +1519,32 @@ class OpenconnectEngine(Engine):
         if m and valid_ip(m.group(1)):
             sup.state["remote"] = m.group(1)
             if sup.state["state"] == "starting":
-                sup.set_state("connecting", f"Connecting to {self.cfg['host']}…")
+                sup.set_state("connecting", f"Connecting to {self.target_host}…")
             return
         m = re.match(r"Got Legacy IP address (\S+)$", line)
         if m and valid_ip(m.group(1), 4):
             sup.state["ip"] = m.group(1)
             return
         if line.startswith("Configured as ") and self.configured_at is None:
+            m = re.match(r"Configured as ([0-9.]+)[, ]", line)
+            if m and valid_ip(m.group(1), 4) and not sup.state["ip"]:
+                sup.state["ip"] = m.group(1)
             self.configured_at = time.monotonic()
             sup.set_state("connecting", "Setting up routes…")
+            return
+        if line.startswith("DTLS "):
+            # DTLS is only the fast path: its dead peer detection restarts DTLS while the
+            # TLS (CSTP) channel keeps the tunnel up, and no "reconnected" would follow.
             return
         if sup.state["state"] == "connected" and (
                 re.match(r"sleep \d+s, remaining timeout \d+s", line) or "Detected dead peer" in line
                 or "detected dead peer" in line):
             sup.set_state("reconnecting", "Connection lost, reconnecting…")
             return
-        if sup.state["state"] == "reconnecting" and (
-                line.startswith("Connected to HTTPS on ") or "DTLS tunnel connected" in line):
-            sup.set_state("connected", f"Connected to {self.cfg['host']}")
+        if sup.state["state"] == "reconnecting" and line.startswith("CSTP connected."):
+            # (the script's "reconnected" marker, matched above, also ends it)
+            self.retry_reason = ""
+            sup.set_state("connected", f"Connected to {self.target_host}")
             return
         if re.match(r"Script '.*' (returned error -?\d+|exited abnormally)|Failed to spawn script", line):
             if not sup.stopping:
@@ -1449,14 +1561,24 @@ class OpenconnectEngine(Engine):
             self.cert_pin = m.group(1)
         if "fingerprint(s) specified via --servercert match" in line or \
                 line.startswith("SSL connection failure: Error in the certificate"):
-            sup.cert_event(pin=self.cert_pin, host=self.cert_host or self.cfg["host"])
+            sup.cert_event(pin=self.cert_pin, host=self.cert_host or self.target_host)
             sup.fail("cert", "The gateway's certificate is not trusted.")
             return
         if line.startswith("Creating SSL connection failed"):
             self.ssl_failed = True
             return
         for rx, code, msg in self.FATAL:
-            if rx.match(line):
+            m = rx.match(line)
+            if m:
+                if code == "cookie":
+                    msg = self.COOKIE_MESSAGES.get(self.cfg["kind"], msg)
+                msg = msg.format(*m.groups())
+                if self.up and rx.pattern.startswith(self.STARTUP_ONLY):
+                    self.exit_reason = self.retry_reason = msg
+                    return
+                if rx.pattern == "Reconnect failed" and self.retry_reason:
+                    # say why: the gateway's last answer to the reconnect attempts
+                    msg = msg.rstrip(".") + ". " + self.retry_reason
                 sup.fail(code, msg)
                 return
         m = re.match(r"(.+); exiting\.?$", line)
@@ -1469,11 +1591,12 @@ class OpenconnectEngine(Engine):
         if self.configured_at and not self.up and now - self.configured_at > 5 and \
                 not self.sup.stopping and os.path.isdir(f"{SYS_NET}/{self.sup.ifname}"):
             self.up = True
-            self.sup.set_state("connected", f"Connected to {self.cfg['host']}", dev=self.sup.ifname)
+            self.sup.set_state("connected", f"Connected to {self.target_host}", dev=self.sup.ifname)
 
     def exit_error(self, rc: int):
         if rc == 2:
-            return "cookie", "The gateway rejected the sign-in session. Please sign in again."
+            return "cookie", self.COOKIE_MESSAGES.get(
+                self.cfg["kind"], "The gateway rejected the sign-in session. Please sign in again.")
         if self.ssl_failed and not self.up:
             if self.cfg["kind"] == "f5":
                 return "cookie", "The F5 session is no longer valid. Please sign in again."
@@ -1879,7 +2002,10 @@ class Supervisor:
         return {"t": "state", **self.state}
 
     def fail(self, code: str, message: str):
-        """Report the first failure to the GUI; later ones only go to the log."""
+        """Report the first failure to the GUI; later ones only go to the log. The message
+        may contain text from the gateway: clean it like a log line (control and format
+        characters, secrets)."""
+        message = self._clean(message)
         self.note("Error: " + message)
         if self.error_sent:
             return
@@ -2125,10 +2251,11 @@ class Supervisor:
         ip = self.peer_ip()
         if ip:
             return [ip] if ":" not in ip else []
-        if valid_ip(self.cfg["host"]):
-            return [self.cfg["host"]] if ":" not in self.cfg["host"] else []
+        host = getattr(self.engine, "target_host", "") or self.cfg["host"]
+        if valid_ip(host):
+            return [host] if ":" not in host else []
         try:
-            infos = socket.getaddrinfo(self.cfg["host"], self.cfg["port"], socket.AF_INET,
+            infos = socket.getaddrinfo(host, self.cfg["port"], socket.AF_INET,
                                        socket.SOCK_STREAM)
         except OSError:
             return []
@@ -2154,7 +2281,7 @@ class Supervisor:
         self.sel.register(self.out_fd, selectors.EVENT_READ, ("engine", None))
         if stdin_data:
             self._write_engine(stdin_data)
-        self.set_state("connecting", f"Connecting to {self.cfg['host']}…")
+        self.set_state("connecting", f"Connecting to {self.engine.target_host}…")
 
     def _write_engine(self, data: bytes):
         if not self.proc or not self.proc.stdin:

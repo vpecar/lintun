@@ -54,6 +54,7 @@ class InstallShModes(unittest.TestCase):
                               ("lintun/tunnel-script.sh", 0o755),
                               ("lintun/dns-resolved.sh", 0o755),
                               ("lintun/sso/lintun-sso", 0o755),
+                              ("lintun/sso/lintun-ext-browser", 0o755),
                               ("lintun/helper/charon-cmd.conf", 0o644)):
                 self.assertEqual(stat.S_IMODE((share / rel).stat().st_mode), mode, rel)
             helper = load("lintun_helper_installed", helper_dir / "lintun-helper")
@@ -82,6 +83,36 @@ class DebControl(unittest.TestCase):
         self.assertIn("polkitd | policykit-1", recommends)
         self.assertIn("libfoo1", depends)
         self.assertIn("openconnect (>= 9.12)", depends)
+
+    def test_cisco_packaging(self):
+        # lintun-sso's Cisco sign-in needs python3-cryptography; openconnect's csd-post.sh
+        # (the optional HostScan report) needs curl, and xmlstarlet for a complete report.
+        depends = self.field(self.bd.control_text(1, []), "Depends")
+        for pkg in ("python3-cryptography", "curl", "xmlstarlet"):
+            self.assertIn(pkg, depends)
+        self.assertIn("lintun/sso/lintun-ext-browser", self.bd.APP_EXECUTABLES)
+        for rel in self.bd.APP_EXECUTABLES:
+            self.assertTrue(os.access(ROOT / rel, os.X_OK), rel)
+        text = self.bd.control_text(1, [])
+        self.assertIn("Cisco AnyConnect", text)
+        self.assertIn("Cisco, AnyConnect and Cisco Secure Client are", text)
+
+    def test_version_and_changelog(self):
+        self.assertEqual(self.bd.__version__, "1.2.0")   # build-deb.py imports it from lintun
+        self.assertEqual(self.bd.CHANGELOG[0][0], self.bd.__version__)
+        log = self.bd.changelog_text()
+        self.assertTrue(log.startswith("lintun (1.2.0) stable; urgency=medium\n"))
+        self.assertTrue(all(len(l) <= 80 for l in log.splitlines()))
+
+
+class DesktopEntry(unittest.TestCase):
+    def test_cisco_keywords(self):
+        text = (ROOT / "data" / "lintun.desktop").read_text()
+        comment = next(l for l in text.splitlines() if l.startswith("Comment="))
+        keywords = next(l for l in text.splitlines() if l.startswith("Keywords=")).split("=", 1)[1]
+        self.assertIn("Cisco AnyConnect", comment)
+        for word in ("cisco", "anyconnect", "secure client"):
+            self.assertIn(word, keywords.split(";"))
 
 
 if __name__ == "__main__":

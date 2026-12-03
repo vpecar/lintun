@@ -6,7 +6,7 @@ replaces its privileged actions: run directory ownership checks, dropping to the
 ip/resolvectl (recorded into a file), engine paths (tests/fakebin) and the environment
 (so FAKE_* knobs reach the fakes)."""
 import importlib.machinery, importlib.util, json, os, pwd, shutil, signal, socket, stat, \
-    subprocess, sys, tempfile, textwrap, time, unittest
+    subprocess, sys, tempfile, textwrap, time, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,7 +19,10 @@ H = importlib.util.module_from_spec(spec)
 loader.exec_module(H)
 
 PIN = "pin-sha256:EMh/uvg71yjm3mA43QMGXUxBEs79g7eSG1VVztM6fLs="
+PIN2 = "pin-sha256:" + "Q" * 43 + "="
 DIGEST = "f58b0087" + "0" * 48 + "deadbeef"
+STRAPKEY = "MHcCAQEEI" + "A" * 155                      # the shape of a base64 SEC1 P-256 key
+CISCO_COOKIE = f"openconnect_strapkey={STRAPKEY}; webvpn=835278264@921600@1221512527@6B9E7F"
 
 
 def cfg(**kw):
@@ -29,6 +32,12 @@ def cfg(**kw):
             "routing": {"mode": "split", "networks": ["10.20.0.0/16"]}, "dns": True}
     base.update(kw)
     return base
+
+
+def cisco_cfg(**kw):
+    c = cfg(kind="cisco", host="asa.example.com", authgroup="", usergroup="", useragent="", csd=False)
+    c.update(kw)
+    return c
 
 
 def ipsec_cfg(**kw):
@@ -74,7 +83,8 @@ class ValidationTest(unittest.TestCase):
         self.bad(cfg(kind="fortinet", engine="charon-cmd"))
         self.bad(ipsec_cfg(engine="openconnect"))
         self.bad(cfg(engine="/bin/sh"))
-        self.bad(cfg(kind="cisco"))
+        self.bad(cfg(kind="anyconnect"))
+        self.bad(cfg(kind="cisco", engine="openfortivpn"))
         self.bad(ipsec_cfg(auth="saml"))
         self.bad(cfg(auth="token"))
         self.bad(cfg(otp="yes"))
@@ -136,6 +146,41 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(c["routing"]["mode"], "full")
 
 
+class CiscoValidationTest(unittest.TestCase):
+    def bad(self, raw, files=None):
+        with self.assertRaises(H.TunnelError, msg=repr(raw)):
+            H.validate_tunnel(raw, files)
+
+    def test_cisco_profiles(self):
+        c = H.validate_tunnel(cisco_cfg())
+        self.assertEqual((c["engine"], c["authgroup"], c["usergroup"], c["useragent"], c["csd"]),
+                         ("openconnect", "", "", "", False))
+        c = H.validate_tunnel({"version": 1, "kind": "cisco", "host": "asa.example.com",
+                               "routing": {"mode": "full", "networks": []}})   # keys are optional
+        self.assertEqual((c["authgroup"], c["usergroup"], c["useragent"], c["csd"]), ("", "", "", False))
+        c = H.validate_tunnel(cisco_cfg(authgroup="Employees (Duo)", usergroup="employees",
+                                        useragent="AnyConnect Linux_64 4.10.07061", csd=True))
+        self.assertEqual(c["useragent"], "AnyConnect Linux_64 4.10.07061")
+        for auth in ("saml", "cert"):
+            H.validate_tunnel(cisco_cfg(auth=auth, client_cert="client-cert.pem", client_key="client-key.pem"),
+                              {"client-cert.pem": b"x", "client-key.pem": b"y"})
+        for group in ("-x", "--authgroup=x", "a\nb", "a\u202eb", "g" * 257, 5, None):
+            self.bad(cisco_cfg(authgroup=group))
+        for ug in ("a/b", "../x", ".", "..", "a b", "x" * 65, "a?b=c", "a%2fb", "é", 1):
+            self.bad(cisco_cfg(usergroup=ug))
+        for ua in ("-x", " x", "x ", "a\nb", "a\tb", "ä", "x" * 129, "\x7f", False):
+            self.bad(cisco_cfg(useragent=ua))
+        for csd in (1, "true", None):
+            self.bad(cisco_cfg(csd=csd))
+        self.bad(cisco_cfg(auth="saml", csd=True))
+        self.bad(cisco_cfg(realm="staff"))
+        # Only Cisco profiles have these keys, even when empty.
+        for key, value in (("authgroup", ""), ("usergroup", "x"), ("useragent", ""), ("csd", False)):
+            self.bad(dict(cfg(), **{key: value}))
+            self.bad(dict(cfg(kind="f5"), **{key: value}))
+            self.bad(dict(ipsec_cfg(), **{key: value}))
+
+
 class SecretsTest(unittest.TestCase):
     def read(self, data: bytes, close=True):
         if close:                                   # a file: "written, then closed" (any size)
@@ -180,6 +225,69 @@ class SecretsTest(unittest.TestCase):
                     "MRHSession=a\x7f", "SVPNCOOKIE=abc"):
             with self.assertRaises(H.TunnelError):
                 H.engine_cookie(f5, {"cookie": bad})
+
+    def test_cisco_cookies(self):
+        c = H.validate_tunnel(cisco_cfg())
+        for good in (CISCO_COOKIE, "webvpn=835278264@921600@1221512527@6B9E7F", "webvpn=x",
+                     f"openconnect_strapkey={STRAPKEY}==; webvpn=" + "t" * 3000):
+            self.assertEqual(H.engine_cookie(c, {"cookie": good}), good)
+        for bad in ("835278264@921600", "webvpn=", "webvpn=a b", "webvpn=a;b", "webvpn=ä", "webvpn=x\n",
+                    f"openconnect_strapkey={STRAPKEY}", f"webvpn=x; openconnect_strapkey={STRAPKEY}",
+                    f"openconnect_strapkey={STRAPKEY};webvpn=x", f"openconnect_strapkey={STRAPKEY}; webvpn=x; y=z",
+                    "openconnect_strapkey=short; webvpn=x", "webvpn=" + "a" * 3001,
+                    "SVPNCOOKIE=abc", "MRHSession=abc; F5_ST=1z1z1z1700000000z604800", "x=1; webvpn=t"):
+            with self.assertRaises(H.TunnelError, msg=bad[:60]) as cm:
+                H.engine_cookie(c, {"cookie": bad})
+            self.assertEqual(cm.exception.code, "cookie")
+            self.assertNotIn(bad[8:] or "\0", str(cm.exception))
+        # ... and the other kinds refuse a Cisco session.
+        for kind in ("fortinet", "f5"):
+            k = H.validate_tunnel(cfg(kind=kind))
+            for bad in (CISCO_COOKIE, "webvpn=abc", f"openconnect_strapkey={STRAPKEY}"):
+                with self.assertRaises(H.TunnelError, msg=(kind, bad[:30])):
+                    H.engine_cookie(k, {"cookie": bad})
+        with self.assertRaises(H.TunnelError):
+            H.engine_cookie(H.validate_tunnel(cfg()), {"cookie": "MRHSession=abc"})
+
+    def test_cisco_connect_url_and_load_balancing(self):
+        c = H.validate_tunnel(cisco_cfg())
+        self.assertEqual(H.connect_url(c, {}), "https://asa.example.com/")
+        self.assertEqual(H.connect_url(H.validate_tunnel(cisco_cfg(port=8443, usergroup="staff")), {}),
+                         "https://asa.example.com:8443/")         # the group path is for the sign-in only
+        self.assertEqual(H.connect_url(c, {"connect_url": "https://ASA.example.com/"}), "https://ASA.example.com/")
+        self.assertEqual(H.connect_url(c, {"connect_url": "https://asa.example.com:4443/"}),
+                         "https://asa.example.com:4443/")
+        # Another cluster member: fine with that member's pin from the same sign-in.
+        lb = {"connect_url": "https://asa2.example.com/", "servercert": PIN2,
+              "resolve": "asa2.example.com:198.51.100.7"}
+        self.assertEqual(H.cisco_connect(c, lb), ("https://asa2.example.com/", "asa2.example.com"))
+        self.assertEqual(H.resolve_arg(c, lb), "asa2.example.com:198.51.100.7")
+        for res in ("asa.example.com:198.51.100.7", "evil.example:198.51.100.7"):
+            with self.assertRaises(H.TunnelError, msg=res):
+                H.resolve_arg(c, dict(lb, resolve=res))
+        self.assertEqual(H.connect_url(c, {"connect_url": "https://[2001:db8::7]:443/", "servercert": PIN2}),
+                         "https://[2001:db8::7]:443/")
+        self.assertEqual(H.connect_url(c, {"connect_url": "https://198.51.100.7/", "servercert": PIN2}),
+                         "https://198.51.100.7/")
+        for secrets in ({"connect_url": "https://asa2.example.com/"},
+                        {"connect_url": "https://asa2.example.com/", "servercert": ""}):
+            with self.assertRaises(H.TunnelError) as cm:      # a pin from the profile is not enough
+                H.connect_url(H.validate_tunnel(cisco_cfg(servercert=PIN)), secrets)
+            self.assertEqual(cm.exception.code, "cert")
+        with self.assertRaises(H.TunnelError):
+            H.connect_url(c, {"connect_url": "https://asa2.example.com/", "servercert": "pin-sha256:x"})
+        for url in ("https://asa.example.com", "https://asa.example.com/staff", "https://asa.example.com//",
+                    "http://asa.example.com/", "https://asa.example.com:0/", "https://asa.example.com:65536/",
+                    "https://asa.example.com:/", "https://-x.example.com/", "https://a..b/", "https://x./",
+                    "https://[fe80::1%eth0]/", "https://[zz::1]/", "https://[192.0.2.1]/", "https://u@asa2.example/",
+                    "https://asa.example.com/\n", "https://asa.example.com/?x", "--script=/tmp/x",
+                    "https://" + "a" * 300 + "/", "file:///etc/shadow"):
+            with self.assertRaises(H.TunnelError, msg=url):
+                H.connect_url(c, {"connect_url": url, "servercert": PIN2})
+        # FortiGate and F5 keep the same-host rule.
+        with self.assertRaises(H.TunnelError):
+            H.connect_url(H.validate_tunnel(cfg()), {"connect_url": "https://asa2.example.com/",
+                                                     "servercert": PIN2})
 
     def test_connect_url_resolve_pin(self):
         c = H.validate_tunnel(cfg())
@@ -230,6 +338,27 @@ class ArgvTest(unittest.TestCase):
                                 "--script", "s", "--timestamp", "--", "https://vpn.example.com/"])
         v6 = H.validate_tunnel(cfg(routing={"mode": "split", "networks": ["fd00::/8"]}))
         self.assertNotIn("--disable-ipv6", H.openconnect_argv("oc", v6, {}, "tunlc00", "s"))
+
+    def test_openconnect_cisco(self):
+        c = H.validate_tunnel(cisco_cfg(authgroup="Staff", usergroup="staff", csd=True,
+                                        routing={"mode": "full", "networks": []}))
+        argv = H.openconnect_argv("/usr/sbin/openconnect", c,
+                                  {"servercert": PIN2, "resolve": "asa2.example.com:198.51.100.7",
+                                   "connect_url": "https://asa2.example.com/"},
+                                  "tunlc04", "s", ("/proc/self/fd/5", "/proc/self/fd/6"))
+        self.assertEqual(argv, ["/usr/sbin/openconnect", "--protocol=anyconnect", "--non-inter",
+                                "--cookie-on-stdin", "--servercert", PIN2,
+                                "--resolve", "asa2.example.com:198.51.100.7",
+                                "-c", "/proc/self/fd/5", "-k", "/proc/self/fd/6", "-i", "tunlc04",
+                                "--script", "s", "--timestamp", "--", "https://asa2.example.com/"])
+        c = H.validate_tunnel(cisco_cfg(useragent="AnyConnect Linux_64 4.10.07061"))
+        argv = H.openconnect_argv("oc", c, {}, "tunlc00", "s")
+        self.assertEqual(argv[:4], ["oc", "--protocol=anyconnect", "--non-inter", "--cookie-on-stdin"])
+        self.assertEqual(argv[4:7], ["--useragent=AnyConnect Linux_64 4.10.07061", "-i", "tunlc00"])
+        self.assertEqual(argv[-1], "https://asa.example.com/")
+        for a in argv:      # the sign-in options never reach the root step
+            self.assertFalse(a.startswith(("--authgroup", "--usergroup", "--csd", "--no-external-auth",
+                                           "--user=", "--passwd")) or a in ("-u", "--user"), a)
 
     def test_openfortivpn(self):
         c = H.validate_tunnel(cfg(engine="openfortivpn", realm="staff", trusted_cert=DIGEST))
@@ -386,6 +515,54 @@ class StubSupervisor:
 class EngineLineTest(unittest.TestCase):
     """Text the VPN server controls (banners, XAuth messages) must not fake events."""
 
+    def test_fail_cleans_gateway_text(self):
+        """Review F1: an error event carries text from the gateway (X-Reason, disconnect
+        reason): control/format characters (bidi overrides) and secrets are removed."""
+        sup = types.SimpleNamespace(error_sent=False, sticky=[], events=[], notes=[],
+                                    scrub=["S3cretPassw0rd"])
+        sup._clean = lambda line: H.Supervisor._clean(sup, line)
+        sup.note = sup.notes.append
+        sup.emit = sup.events.append
+        H.Supervisor.fail(sup, "engine", "The VPN service is unavailable: <b>x</b>\u202eabc\x07 S3cretPassw0rd")
+        ev = sup.events[0]
+        self.assertEqual(ev["t"], "error")
+        self.assertNotIn("\u202e", ev["message"])
+        self.assertNotIn("\x07", ev["message"])
+        self.assertNotIn("S3cretPassw0rd", ev["message"])
+        self.assertIn("<b>x</b>", ev["message"])         # plain text; the GUI escapes it
+        H.Supervisor.fail(sup, "engine", "second")
+        self.assertEqual(len(sup.events), 1)
+
+    def test_cluster_member_is_named(self):
+        """Review F3: after a load-balancing redirect, status texts and the certificate
+        event name the member the tunnel goes to, not the configured host."""
+        c = H.validate_tunnel(cisco_cfg())
+        sup = StubSupervisor(c)
+        sup.secrets = {"cookie": "webvpn=835278264@921600@1221512527@6B9E", "servercert": PIN,
+                       "connect_url": "https://asa2.example.com/"}
+        sup.alloc_if = lambda prefix: "tunlc00"
+        sup.client_memfds = lambda skip_encrypted: ((), None)
+        sup.id = "p1"
+        cert_events = []
+        sup.cert_event = lambda **kw: cert_events.append(kw)
+        states = []
+        sup.set_state = lambda state, detail=None, **kw: states.append(detail)
+        saved = H.find_engine, H.aux_path, H.openconnect_argv
+        H.find_engine = lambda name: "/usr/sbin/openconnect"
+        H.aux_path = lambda name: "/nonexistent/" + name
+        H.openconnect_argv = lambda *a: ["openconnect"]
+        try:
+            e = H.OpenconnectEngine(sup)
+            e.prepare()
+        finally:
+            H.find_engine, H.aux_path, H.openconnect_argv = saved
+        self.assertEqual(e.target_host, "asa2.example.com")
+        sup.state["state"] = "starting"
+        e.on_line("Connected to 198.51.100.2:443")
+        self.assertEqual(states[-1], "Connecting to asa2.example.com…")
+        e.on_line("None of the 1 fingerprint(s) specified via --servercert match server's certificate: " + PIN)
+        self.assertEqual(cert_events, [{"pin": PIN, "host": "asa2.example.com"}])
+
     def test_charon(self):
         sup = StubSupervisor(H.validate_tunnel(ipsec_cfg()))
         e = H.CharonEngine(sup)
@@ -509,6 +686,107 @@ class EngineLineTest(unittest.TestCase):
         self.assertEqual((sup.state["ip"], sup.state["ip6"]), ("10.1.1.1", "fd00::5"))
         e.on_line("[2026-12-03 10:00:00] Script '/x/tunnel-script.sh' returned error 1")
         self.assertEqual(sup.events, ["routes"])
+
+    def oc_up(self, c):
+        sup = StubSupervisor(H.validate_tunnel(c))
+        sup.fail = lambda code, msg: sup.events.append((code, msg))
+        e = H.OpenconnectEngine(sup)
+        for line in ("Connected to 203.0.113.10:443", "Got CONNECT response: HTTP/1.1 200 OK",
+                     "CSTP connected. DPD 30, Keepalive 20",
+                     "Configured as 10.1.1.9, with SSL connected and DTLS in progress",
+                     "lintun-tunnel-script: configured dev=tunlc00 ip= ip6="):
+            e.on_line("[2026-12-03 10:00:00] " + line)
+        self.assertEqual((sup.state["state"], sup.state["ip"], sup.events), ("connected", "10.1.1.9", []))
+        return sup, e
+
+    def test_dtls_dead_peer_is_not_a_reconnect(self):
+        """DTLS DPD only restarts DTLS; nothing would ever end "reconnecting" (all protocols)."""
+        for c in (cisco_cfg(), cfg(), cfg(kind="f5")):
+            sup, e = self.oc_up(c)
+            for line in ("DTLS Dead Peer Detection detected dead peer!",
+                         "DTLS handshake failed: Resource temporarily unavailable, try again.",
+                         "DTLS Dead Peer Detection detected dead peer! Detected dead peer"):
+                e.on_line("[2026-12-03 10:00:00] " + line)
+                self.assertEqual(sup.state["state"], "connected", line)
+            e.on_line("[2026-12-03 10:00:00] CSTP Dead Peer Detection detected dead peer!")
+            self.assertEqual(sup.state["state"], "reconnecting")
+            for line in ("Connected to HTTPS on asa.example.com with ciphersuite (TLS1.3)",
+                         "Established DTLS connection (using GnuTLS)", "DTLS tunnel connected",
+                         "Got CONNECT response: HTTP/1.1 200 OK"):
+                e.on_line("[2026-12-03 10:00:00] " + line)
+                self.assertEqual(sup.state["state"], "reconnecting", line)
+            e.on_line("[2026-12-03 10:00:00] CSTP connected. DPD 30, Keepalive 20")
+            self.assertEqual(sup.state["state"], "connected")
+            e.on_line("sleep 10s, remaining timeout 300s")
+            self.assertEqual(sup.state["state"], "reconnecting")
+            e.on_line("lintun-tunnel-script: reconnected dev=tunlc00 ip=10.1.1.9 ip6=")
+            self.assertEqual((sup.state["state"], sup.events), ("connected", []))
+
+    def test_anyconnect_fatal_lines(self):
+        cases = (
+            (cisco_cfg(), "Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized",
+             ("cookie", "The Cisco session is no longer valid. Please sign in again.")),
+            (cisco_cfg(), "Cookie was rejected by server; exiting.",
+             ("cookie", "The Cisco session is no longer valid. Please sign in again.")),
+            (cfg(), "Cookie was rejected by server; exiting.",
+             ("cookie", "The gateway rejected the sign-in session. Please sign in again.")),
+            (cisco_cfg(), "Got inappropriate HTTP CONNECT response: HTTP/1.1 403 Forbidden",
+             ("engine", "The gateway refused the connection (HTTP/1.1 403 Forbidden).")),
+            (cisco_cfg(), "VPN service unavailable; reason: Maximum number of sessions reached",
+             ("engine", "The VPN service is unavailable: Maximum number of sessions reached")),
+            (cisco_cfg(), "No MTU received. Aborting", ("engine",)),
+            (cisco_cfg(), "Reconnect gave different Legacy IP address (10.1.1.2 != 10.1.1.9)", ("engine",)),
+            (cisco_cfg(), "Reconnect gave different IPv6 netmask (64 != 128)", ("engine",)),
+            (cisco_cfg(), "Received server disconnect: 00 'Idle timeout'",
+             ("engine", "The gateway ended the session: Idle timeout")),
+            (cisco_cfg(), "Received server disconnect: 0b '{0} {x}'",
+             ("engine", "The gateway ended the session: {0} {x}")),
+        )
+        for c, line, want in cases:
+            sup = StubSupervisor(H.validate_tunnel(c))
+            sup.fail = lambda code, msg, sup=sup: sup.events.append((code, msg))
+            H.OpenconnectEngine(sup).on_line("[2026-12-03 10:00:00] " + line)
+            self.assertEqual(len(sup.events), 1, line)
+            self.assertEqual(sup.events[0][:len(want)], want, line)
+        # Banner text (not at the start of a line) is not an event.
+        sup = StubSupervisor(H.validate_tunnel(cisco_cfg()))
+        H.OpenconnectEngine(sup).on_line("Banner: VPN service unavailable; reason: x")
+        self.assertEqual(sup.events, [])
+        # While up, a refused CONNECT during a reconnect is retried by openconnect: not fatal yet.
+        sup, e = self.oc_up(cisco_cfg())
+        e.on_line("CSTP Dead Peer Detection detected dead peer!")
+        for line in ("VPN service unavailable; reason: busy", "No MTU received. Aborting",
+                     "Got inappropriate HTTP CONNECT response: HTTP/1.1 502 Bad Gateway"):
+            e.on_line(line)
+        self.assertEqual((sup.events, sup.state["state"]), ([], "reconnecting"))
+        self.assertEqual(e.exit_error(1), ("engine", "openconnect stopped: The gateway refused the connection "
+                                                     "(HTTP/1.1 502 Bad Gateway)."))
+        e.on_line("Reconnect failed")
+        # The gateway's last answer to the reconnect attempts says why (review F2).
+        self.assertEqual(sup.events, [("engine", "The connection was lost and could not be restored. "
+                                                 "The gateway refused the connection (HTTP/1.1 502 Bad "
+                                                 "Gateway).")])
+        # A reason from an earlier outage that was recovered from is not used.
+        sup, e = self.oc_up(cisco_cfg())
+        e.on_line("CSTP Dead Peer Detection detected dead peer!")
+        e.on_line("VPN service unavailable; reason: License limit reached")
+        e.on_line("CSTP connected. DPD 30, Keepalive 20")
+        e.on_line("CSTP Dead Peer Detection detected dead peer!")
+        e.on_line("Reconnect failed")
+        self.assertEqual(sup.events, [("engine", "The connection was lost and could not be restored.")])
+        sup, e = self.oc_up(cisco_cfg())
+        e.on_line("CSTP Dead Peer Detection detected dead peer!")
+        e.on_line("VPN service unavailable; reason: License limit reached")
+        e.on_line("Reconnect failed")
+        self.assertEqual(sup.events, [("engine", "The connection was lost and could not be restored. "
+                                                 "The VPN service is unavailable: License limit reached")])
+        sup, e = self.oc_up(cisco_cfg())
+        e.on_line("Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized")
+        self.assertEqual([c for c, _ in sup.events], ["cookie"])
+        e = H.OpenconnectEngine(StubSupervisor(H.validate_tunnel(cisco_cfg())))
+        self.assertEqual(e.exit_error(2), ("cookie", "The Cisco session is no longer valid. Please sign in again."))
+        e = H.OpenconnectEngine(StubSupervisor(H.validate_tunnel(cfg())))
+        self.assertEqual(e.exit_error(2)[0], "cookie")
 
     def test_openfortivpn(self):
         sup = StubSupervisor(H.validate_tunnel(cfg(engine="openfortivpn")))
@@ -1020,6 +1298,71 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(err["code"], "engine")
         self.assertIn("ended the session", err["message"])
         self.finish(p, c, code=1)
+
+    def test_cisco_end_to_end(self):
+        """Cisco: strapkey cookie on stdin only, --useragent, load-balanced member, DTLS DPD."""
+        cookie_file = self.tmp / "cookie.txt"
+        secrets = {"cookie": CISCO_COOKIE, "servercert": PIN, "connect_url": "https://asa2.example.com:8443/",
+                   "resolve": "asa2.example.com:203.0.113.10"}
+        p, c = self.start(cisco_cfg(useragent="AnyConnect Linux_64 4.10.07061", authgroup="Staff"), secrets,
+                          FAKE_OC_COOKIE_FILE=str(cookie_file), FAKE_OC_DTLSDPD="1",
+                          FAKE_OC_BANNER="Authorised use only")
+        hello = c.wait(lambda m: m["t"] == "hello")
+        self.assertEqual((hello["kind"], hello["engine"]), ("cisco", "openconnect"))
+        st = c.state("connected")
+        self.assertEqual((st["dev"], st["ip"], st["remote"]), ("tunlc00", "10.212.134.200", "203.0.113.10"))
+        c.wait(lambda m: m["t"] == "log" and "DTLS Dead Peer Detection" in m["line"])
+        time.sleep(0.3)
+        c.pump()
+        self.assertFalse(any(m["t"] == "state" and m["state"] == "reconnecting" for m in c.msgs))
+        self.assertEqual(cookie_file.read_text(), CISCO_COOKIE)
+        argv = json.loads((self.tmp / "argv.json").read_text())["argv"]
+        self.assertEqual(argv[1:4], ["--protocol=anyconnect", "--non-inter", "--cookie-on-stdin"])
+        self.assertIn("--useragent=AnyConnect Linux_64 4.10.07061", argv)
+        self.assertEqual(argv[-2:], ["--", "https://asa2.example.com:8443/"])
+        self.assertFalse(any("Staff" in a or "authgroup" in a for a in argv))
+        self.assertNotIn(STRAPKEY, json.dumps(argv))
+        c.send({"cmd": "stop"})
+        self.finish(p, c)
+        log = self.log()
+        self.assertIn("CSTP connected. DPD 30, Keepalive 20", log)
+        self.assertIn("Send BYE packet: Aborted by caller", log)
+        for secret in (STRAPKEY, "1221512527@6B9E7F"):
+            self.assertNotIn(secret, log)
+        self.assertIn("STOCK disconnect", self.rec.read_text())
+
+    def test_cisco_reconnect_and_server_disconnect(self):
+        p, c = self.start(cisco_cfg(), {"cookie": "webvpn=t0ken"}, FAKE_OC_RECONNECT="1",
+                          FAKE_OC_DISCONNECT="1")
+        c.state("connected")
+        c.state("reconnecting")
+        c.wait(lambda m: m["t"] == "log" and "reconnected dev=tunlc00" in m["line"])
+        states = [m["state"] for m in c.msgs if m["t"] == "state"]
+        self.assertEqual(states[states.index("reconnecting") + 1:][:1], ["connected"])
+        err = c.wait(lambda m: m["t"] == "error")
+        self.assertEqual((err["code"], err["message"]), ("engine", "The gateway ended the session: Idle timeout"))
+        self.finish(p, c, code=1)
+
+    def test_cisco_rejected_cookie_unavailable_and_bad_input(self):
+        p, c = self.start(cisco_cfg(), {"cookie": "webvpn=badtoken"})
+        err = c.wait(lambda m: m["t"] == "error")
+        self.assertEqual((err["code"], err["message"]),
+                         ("cookie", "The Cisco session is no longer valid. Please sign in again."))
+        self.finish(p, c, code=1)
+        p, c = self.start(cisco_cfg(), {"cookie": "webvpn=t"}, FAKE_OC_503="Maximum sessions reached")
+        err = c.wait(lambda m: m["t"] == "error")
+        self.assertEqual((err["code"], err["message"]),
+                         ("engine", "The VPN service is unavailable: Maximum sessions reached"))
+        self.finish(p, c, code=1)
+        p, c = self.start(cisco_cfg(), {"cookie": "SVPNCOOKIE=abc"})
+        self.assertEqual(c.wait(lambda m: m["t"] == "error")["code"], "cookie")
+        self.finish(p, c, code=1)
+        # Load balancing without the member's pin: refused before anything runs.
+        (self.tmp / "argv.json").unlink()
+        p, c = self.start(cisco_cfg(), {"cookie": "webvpn=t", "connect_url": "https://asa2.example.com/"})
+        self.assertEqual(c.wait(lambda m: m["t"] == "error")["code"], "cert")
+        self.finish(p, c, code=1)
+        self.assertFalse((self.tmp / "argv.json").exists())
 
     def test_openfortivpn_routes_dns_prompt_relay_and_bytes(self):
         conf = cfg(engine="openfortivpn", routing={"mode": "split", "networks": ["192.168.50.0/24", "fd00::/8"]})

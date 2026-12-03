@@ -691,6 +691,248 @@ class TunnelTest(unittest.TestCase):
         c.answer_form(c.forms[1], None)
 
 
+CISCO_KNOBS = ("FAKE_OC_GROUPS", "FAKE_OC_2FA", "FAKE_OC_PUSH_DELAY", "FAKE_OC_REDIRECT", "FAKE_OC_SSO",
+               "FAKE_OC_SSO_GROUP", "FAKE_SSO_MODE")
+
+
+class CiscoTunnelTest(unittest.TestCase):
+    """TunnelConnection with Cisco AnyConnect profiles: ocauth against the fake
+    openconnect's anyconnect sign-in mode, lintun-sso replaced by small scripts."""
+    setUp, tearDown, make, conn, secrets, connected, stop = (
+        TunnelTest.setUp, TunnelTest.tearDown, TunnelTest.make, TunnelTest.conn, TunnelTest.secrets,
+        TunnelTest.connected, TunnelTest.stop)
+
+    def run(self, result=None):
+        for k in CISCO_KNOBS:
+            os.environ.pop(k, None)
+        try:
+            return super().run(result)
+        finally:
+            for k in CISCO_KNOBS:
+                os.environ.pop(k, None)
+
+    def cfg(self, **kw):
+        kw.setdefault("host", "vpn.example.com")
+        kw.setdefault("mode", "full")
+        return TunnelConfig(kind="cisco", **kw)
+
+    def watch_groups(self, c):
+        c.groups = []
+        c.groupChosen.connect(c.groups.append)
+        return c
+
+    def test_password_group_and_duo_push(self):
+        c = self.watch_groups(self.make(self.cfg(usergroup="staff"), FAKE_OC_GROUPS="Employees|Contractors",
+                                        FAKE_OC_2FA="second", FAKE_OC_PUSH_DELAY="1.5"))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.forms), c.log)
+        c.answer_form(c.forms[0], {"username": "alice", "password": "secret", "remember_username": True})
+        self.assertTrue(wait_for(lambda: len(c.forms) == 2), c.log)
+        group = c.forms[1]
+        self.assertEqual((group.purpose, group.fields[0].kind, group.fields[0].options),
+                         ("ocauth", "select", ["Employees", "Contractors"]))
+        c.answer_form(group, {"choice": "Contractors"})
+        self.assertTrue(wait_for(lambda: len(c.forms) == 3), c.log)
+        code = c.forms[2]
+        self.assertEqual(code.title, "Two-factor authentication")
+        self.assertIn("Duo", code.message)
+        c.answer_form(code, {"value": "push"})
+        self.assertEqual(c.detail, "Waiting for the server (approve the sign-in on your phone if asked)…")
+        self.connected(c, 15)
+        s = self.secrets(c)
+        self.assertTrue(s["cookie"].startswith("openconnect_strapkey="))
+        self.assertIn("; webvpn=835278264@", s["cookie"])
+        self.assertEqual((s["servercert"], s["connect_url"], s["resolve"]),
+                         (PIN, "https://vpn.example.com/", "vpn.example.com:203.0.113.10"))
+        self.assertEqual(c.groups, ["Contractors"])
+        log = "\n".join(c.log)
+        for secret in ("secret", "webvpn=", "openconnect_strapkey", "835278264"):
+            self.assertNotIn(secret, log)
+        self.assertIn("/staff", log)                       # the group URL path was used
+        self.stop(c)
+
+    def test_saved_group_is_not_offered_again(self):
+        c = self.watch_groups(self.make(self.cfg(authgroup="Employees"), FAKE_OC_GROUPS="Employees|Contractors"))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.forms))
+        c.answer_form(c.forms[0], {"username": "alice", "password": "secret"})
+        self.connected(c)
+        self.assertEqual((len(c.forms), c.groups), (1, []))
+        self.stop(c)
+
+    def test_load_balancing_and_bad_address(self):
+        c = self.make(self.cfg(), FAKE_OC_REDIRECT="vpn2.example.com:8443")
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.forms))
+        c.answer_form(c.forms[0], {"username": "alice", "password": "secret"})
+        self.connected(c)
+        s = self.secrets(c)
+        self.assertEqual((s["connect_url"], s["servercert"], s["resolve"]),
+                         ("https://vpn2.example.com:8443/", PIN, "vpn2.example.com:203.0.113.10"))
+        self.assertTrue(any("vpn2.example.com (load balancing)" in l for l in c.log))
+        self.stop(c)
+        os.environ["FAKE_OC_REDIRECT"] = "bad_host"
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: len(c.forms) == 2))
+        c.answer_form(c.forms[1], {"username": "alice", "password": "secret"})
+        self.assertTrue(wait_for(lambda: c.state == cm.DISCONNECTED and c.errors), c.log)
+        self.assertIn("not valid", c.errors[-1])
+
+    def test_sso_group_is_named_in_the_error(self):
+        os.environ.update(FAKE_OC_GROUPS="PW|SAML", FAKE_OC_SSO="embedded", FAKE_OC_SSO_GROUP="SAML")
+        c = self.make(self.cfg(authgroup="SAML"))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.forms))
+        c.answer_form(c.forms[0], {"username": "alice", "password": "secret"})
+        self.assertTrue(wait_for(lambda: c.state == cm.DISCONNECTED and c.errors), c.log)
+        self.assertIn("single sign-on", c.errors[0])
+        self.assertEqual(c.auth_failed, [])
+
+    # single sign-on (lintun-sso replaced) ---------------------------------------
+    def sso_prog(self, body: str):
+        sys.path.insert(0, str(ROOT / "tests"))
+        from fakeasa import make_cert
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        _c, _k, der = make_cert(str(d))
+        prog = d / "sso"
+        prog.write_text("import json, os, sys\na = json.loads(sys.argv[1])\n"
+                        f"der = {base64.b64encode(der).decode()!r}\n" + body)
+        saved = paths.sso_program
+        paths.sso_program = lambda: prog
+        self.addCleanup(setattr, paths, "sso_program", saved)
+        from lintun import certpin
+        return certpin.spki_pin_from_der(der), d
+
+    def test_sso_group_list_then_session(self):
+        pin, d = self.sso_prog(
+            "open(os.environ['T_ARGS'], 'a').write(json.dumps(a) + '\\n')\n"
+            "if not a['authgroup']:\n"
+            "    print(json.dumps({'error': 'group', 'groups': ['PW', 'SAML']})); sys.exit(7)\n"
+            "print(json.dumps({'cookies': {'webvpn': 'T0K3N@1', 'openconnect_strapkey': 'A' * 164},\n"
+            "                  'host': 'vpn2.example.com', 'port': 8443, 'cert': der, 'uri': ''}))\n")
+        os.environ["T_ARGS"] = str(d / "args.jsonl")
+        self.addCleanup(os.environ.pop, "T_ARGS", None)
+        c = self.watch_groups(self.make(self.cfg(auth="saml", usergroup="employees", useragent="UA 1")))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.forms), c.log)
+        form = c.forms[0]
+        self.assertEqual((form.purpose, form.fields[0].options), ("ssogroup", ["PW", "SAML"]))
+        c.answer_form(form, {"group": "SAML"})
+        self.connected(c)
+        self.assertEqual(self.secrets(c), {"cookie": "openconnect_strapkey=" + "A" * 164 + "; webvpn=T0K3N@1",
+                                           "servercert": pin, "connect_url": "https://vpn2.example.com:8443/"})
+        self.assertEqual(c.groups, ["SAML"])
+        args = [json.loads(l) for l in (d / "args.jsonl").read_text().splitlines()]
+        self.assertEqual([a["authgroup"] for a in args], ["", "SAML"])
+        self.assertEqual((args[0]["kind"], args[0]["url"], args[0]["user_agent"]),
+                         ("cisco", "https://vpn.example.com/employees", "UA 1"))
+        self.assertNotIn("cookies", args[0])
+        self.assertFalse(any("T0K3N" in l for l in c.log))
+        self.stop(c)
+
+    def test_sso_errors(self):
+        self.sso_prog("mode = os.environ['FAKE_SSO_MODE']\n"
+                      "print(json.dumps({'error': mode, 'message': 'Access denied by IdP'})); sys.exit(7)\n")
+        expect = {"not-sso": ("signs in with a password", False), "hostscan": ("HostScan", False),
+                  "client-cert": ("client certificate", False), "denied": ("Access denied by IdP", True),
+                  "protocol": ("Access denied by IdP", False)}
+        for mode, (text, auth) in expect.items():
+            os.environ["FAKE_SSO_MODE"] = mode
+            c = self.make(self.cfg(auth="saml"))
+            c.connect_vpn()
+            self.assertTrue(wait_for(lambda: c.state == cm.DISCONNECTED and c.errors), (mode, c.log))
+            self.assertIn(text, c.errors[0], mode)
+            self.assertEqual(c.auth_failed, ["auth"] if auth else [], mode)
+
+    def test_sso_session_on_another_server_needs_its_certificate(self):
+        self.sso_prog("print(json.dumps({'cookies': {'webvpn': 'T1', 'openconnect_strapkey': ''},\n"
+                      "                  'host': 'vpn2.example.com', 'port': 443}))\n")
+        c = self.make(self.cfg(auth="saml"))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.state == cm.DISCONNECTED and c.errors), c.log)
+        self.assertIn("did not return its certificate", c.errors[0])
+
+    def test_sso_tls_of_a_cluster_member_is_trusted_for_this_connection(self):
+        """Review F4/F5/F11: a gateway the sign-in was sent on to may be trusted, for this
+        connection only (passed to lintun-sso as "pins"); the profile's pin is kept."""
+        _pin, d = self.sso_prog(
+            "open(os.environ['T_ARGS'], 'a').write(json.dumps(a) + '\\n')\n"
+            "if not a.get('pins'):\n"
+            f"    print(json.dumps({{'error': 'tls', 'host': 'vpn2.example.com', 'sha256': '{SHA}',\n"
+            "                      'role': 'gateway'})); sys.exit(3)\n"
+            "print(json.dumps({'cookies': {'webvpn': 'T0K3N@1', 'openconnect_strapkey': 'A' * 164},\n"
+            "                  'host': 'vpn2.example.com', 'port': 443, 'cert': der, 'uri': ''}))\n")
+        os.environ["T_ARGS"] = str(d / "args.jsonl")
+        self.addCleanup(os.environ.pop, "T_ARGS", None)
+        own = "ab" * 32
+        c = self.make(self.cfg(auth="saml", trusted_cert=own))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.certs), c.log)
+        self.assertEqual((c.certs[0].host, c.certs[0].sha256), ("vpn2.example.com", SHA))
+        c.answer_cert(c.certs[0], True)
+        self.connected(c)
+        args = [json.loads(l) for l in (d / "args.jsonl").read_text().splitlines()]
+        self.assertEqual([(x.get("pin_sha256"), x.get("pins")) for x in args],
+                         [(own, None), (own, [SHA])])
+        disk = TunnelConfig.load(c.profile.config_path)
+        self.assertEqual((disk.trusted_cert, disk.servercert), (own, ""))
+        self.assertTrue(any("trusted for this connection only" in l for l in c.log))
+        self.stop(c)
+
+    def test_sso_tls_of_an_identity_provider_is_not_offered(self):
+        """Review F4: a TLS error on another page (the identity provider) fails; it is
+        never stored as the gateway's certificate."""
+        c = self.make(self.cfg(auth="saml"))
+        c.state = cm.STARTING
+        c._sso_tls({"error": "tls", "host": "adfs.corp.local", "sha256": SHA, "role": "page"})
+        self.assertEqual(c.certs, [])
+        self.assertIn("adfs.corp.local has an invalid security certificate", c.errors[-1])
+        # The same certificate again after the user trusted it: fail, do not ask forever.
+        c = self.make(self.cfg(auth="saml"))
+        c.state = cm.STARTING
+        c._session_certs.append(("vpn2.example.com", SHA, ""))
+        c._sso_tls({"error": "tls", "host": "vpn2.example.com", "sha256": SHA, "role": "gateway"})
+        self.assertEqual(c.certs, [])
+        self.assertIn("still fails", c.errors[-1])
+        c.state = cm.DISCONNECTED
+
+    def test_member_certificate_is_not_stored_as_the_profiles(self):
+        """Review F3: trusting the certificate of another host never replaces the pin of
+        the profile's own server."""
+        from lintun.tunnel import CertInfo
+        c = self.make(self.cfg())
+        c._store_cert(CertInfo(host="asa2.example.com", sha256=SHA, pin=PIN, reason=""))
+        disk = TunnelConfig.load(c.profile.config_path)
+        self.assertEqual((disk.servercert, disk.trusted_cert), ("", ""))
+        self.assertEqual(c._session_certs, [("asa2.example.com", SHA, PIN)])
+        c._store_cert(CertInfo(host="VPN.example.com", sha256=SHA, pin=PIN, reason=""))
+        disk = TunnelConfig.load(c.profile.config_path)
+        self.assertEqual((disk.servercert, disk.trusted_cert), (PIN, SHA))
+
+    def test_sso_missing_cryptography(self):
+        """Review F8/F19: exit 8 from the Cisco XML part names python3-cryptography."""
+        self.sso_prog("print(json.dumps({'error': 'deps', 'message': \"No module named 'cryptography'\",\n"
+                      "                  'package': 'python3-cryptography'})); sys.exit(8)\n")
+        c = self.make(self.cfg(auth="saml"))
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: c.state == cm.DISCONNECTED and c.errors), c.log)
+        self.assertIn("python3-cryptography", c.errors[0])
+        self.assertNotIn("python3-gi", c.errors[0])
+
+    def test_certificate_sign_in_uses_the_saved_user_name(self):
+        """Review F14: a certificate group that also asks for a user name gets the saved one."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        (d / "c.pem").write_text("-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n")
+        (d / "k.pem").write_text("-----BEGIN PRIVATE KEY-----\nAA\n-----END PRIVATE KEY-----\n")
+        c = self.conn(self.store.create_tunnel("cert", self.cfg(auth="cert", client_cert=""),
+                                               str(d / "c.pem"), str(d / "k.pem")))
+        calls = []
+        c._start_ocauth = lambda user, password: calls.append((user, password))
+        c.profile.username = "alice"
+        c.connect_vpn()
+        self.assertEqual(calls, [("alice", "")])
+
+
 REAL_LAUNCHER = r"""#!PYTHON
 # Runs the REAL lintun-helper "tunnel" command unprivileged: only the privileged
 # actions are replaced (run directory checks, dropping to the user, ip/resolvectl,
@@ -816,6 +1058,41 @@ class RealHelperTest(unittest.TestCase):
         rec = self.rec.read_text()
         self.assertIn("STOCK connect", rec)
         self.assertIn("STOCK disconnect", rec)
+
+    def test_cisco_connect_and_disconnect(self):
+        """Cisco: sign-in (fake openconnect --authenticate, a group chosen), then the real
+        helper starts the fake openconnect, which gets the STRAP key and token on stdin only."""
+        cookie_file = self.tmp / "cookie"
+        for k, v in (("FAKE_OC_GROUPS", "Employees|Contractors"), ("FAKE_OC_COOKIE_FILE", str(cookie_file)),
+                     ("FAKE_OC_DTLSDPD", "1")):
+            os.environ[k] = self.env[k] = v
+        prof = self.store.create_tunnel("cisco", TunnelConfig(kind="cisco", host="vpn.example.com",
+                                                              usergroup="staff", networks=["10.20.0.0/16"]))
+        c = self.conn = TunnelConnection(prof)
+        forms, errors, groups = [], [], []
+        c.formRequested.connect(forms.append)
+        c.errorOccurred.connect(errors.append)
+        c.groupChosen.connect(groups.append)
+        c.connect_vpn()
+        self.assertTrue(wait_for(lambda: forms), c.log)
+        c.answer_form(forms[0], {"username": "alice", "password": "secret"})
+        self.assertTrue(wait_for(lambda: len(forms) == 2), c.log)
+        c.answer_form(forms[1], {"choice": "Employees"})
+        self.assertTrue(wait_for(lambda: c.state == cm.CONNECTED, 20), "\n".join(c.log))
+        self.assertEqual((errors, groups), ([], ["Employees"]))
+        self.assertEqual(c.local_ip, "10.212.134.200")
+        self.assertRegex(cookie_file.read_text(), r"^openconnect_strapkey=[A-Za-z0-9+/]+=*; webvpn=835278264@")
+        argv = json.loads((self.tmp / "argv.json").read_text())["argv"]
+        self.assertIn("--protocol=anyconnect", argv)
+        self.assertEqual(argv[-1], "https://vpn.example.com/")          # no group URL path here
+        self.assertFalse(any(a.startswith(("--authgroup", "--usergroup", "--csd")) for a in argv))
+        self.assertFalse(any("835278264" in a or "strapkey" in a for a in argv))
+        self.assertFalse(any("835278264" in l or "strapkey" in l for l in c.log))
+        self.assertTrue(wait_for(lambda: any("DTLS Dead Peer" in l for l in c.log), 3), "\n".join(c.log))
+        self.assertEqual(c.state, cm.CONNECTED)                          # DTLS DPD is not a reconnect
+        c.disconnect_vpn()
+        self.assertTrue(wait_for(lambda: c.state == cm.DISCONNECTED, 20), "\n".join(c.log))
+        self.assertEqual((c.detail, errors), ("Disconnected", []))
 
     def test_openfortivpn_trust_certificate_with_unremembered_username(self):
         """F9/F14 against the real helper: its validate_tunnel needs the user name in

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake openconnect 9.12 (fortinet/f5) for tests: no network, no root.
+"""Fake openconnect 9.12 (fortinet/f5/anyconnect) for tests: no network, no root.
 
 --authenticate: speaks the real prompt (stderr, no newline) and stdout formats:
   COOKIE='…' HOST='…' CONNECT_URL='…' FINGERPRINT='pin-sha256:…' RESOLVE=…
@@ -21,8 +21,14 @@ Environment knobs (all optional):
   FAKE_OC_IP        assigned address (default 10.212.134.200)
   FAKE_OC_NORESOLVE "1": print the bare "RESOLVE=" (no address known)
   FAKE_ARGV_FILE    if set, argv and the LINTUN_* environment are written there as JSON
+
+--protocol=anyconnect --authenticate (Cisco aggregate-auth as the CLI prints it; see
+anyconnect_auth below for its knobs: FAKE_OC_GROUPS, FAKE_OC_2FA=second|challenge,
+FAKE_OC_SSO, FAKE_OC_CLIENTCERT, FAKE_OC_KEYPASS, FAKE_OC_CSD, FAKE_OC_DENY, FAKE_OC_NOSTRAP,
+FAKE_OC_REDIRECT, FAKE_OC_PUSH_DELAY). EOF on stdin prints "fgets (stdin): …" and exits 1,
+like the real one (no "Failed to complete authentication").
 """
-import json, os, signal, subprocess, sys, time
+import base64, hashlib, json, os, signal, subprocess, sys, time
 
 E = os.environ.get
 PIN = E("FAKE_OC_PIN", "pin-sha256:EMh/uvg71yjm3mA43QMGXUxBEs79g7eSG1VVztM6fLs=")
@@ -48,12 +54,13 @@ def ts(msg, stream=sys.stdout):
     stream.flush()
 
 
-def ask(prompt):
+def ask(prompt, hidden=False):
     err(prompt, end="")
     line = sys.stdin.readline()
+    if hidden:
+        err("")                                     # openconnect ends a hidden read with "\n"
     if not line:
-        err("")
-        err("Failed to complete authentication")   # fgets() error/EOF
+        err("fgets (stdin): Inappropriate ioctl for device")
         sys.exit(1)
     return line.rstrip("\n")
 
@@ -109,7 +116,196 @@ def tls(stream_ts):
         err("-----BEGIN CERTIFICATE-----\nMIIB...fake...\n-----END CERTIFICATE-----")
 
 
+# --- anyconnect sign-in mode ---
+# openconnect 9.12 --protocol=anyconnect --authenticate against an ASA, as the real CLI
+# prints it (see research real-oc-transcripts: prompts without newline, "\n" after a
+# hidden answer, "Login failed." + the form again on a wrong answer). Knobs:
+#   FAKE_OC_GROUPS      "Employees|Contractors": a GROUP list (case-insensitive match or a
+#                       unique prefix, like openconnect); --authgroup answers it
+#   FAKE_OC_SSO         embedded | external: the (SSO) group signs in with single sign-on
+#   FAKE_OC_SSO_GROUP   which group label is the SSO group (default: all of them)
+#   FAKE_OC_2FA         second ("Second Password:" on the form) | challenge ("Response:" form)
+#   FAKE_OC_CODE        accepted code (default 123456; "push" is always accepted)
+#   FAKE_OC_PUSH_DELAY  seconds to wait after "push" (the phone approval)
+#   FAKE_OC_CLIENTCERT  required (a certificate group) | rejected (the certificate is refused)
+#   FAKE_OC_AAA         "1": certificate + user name and password
+#   FAKE_OC_KEYPASS     the client key is encrypted with this pass phrase
+#   FAKE_OC_KEYFMT      pkcs8 (default: "Enter PKCS#8 pass phrase:") | pem (legacy PEM key)
+#   FAKE_OC_CSD         "1": HostScan required (works with --csd-wrapper; without it the
+#                       "run CSD hostscan" error) | stub: without a wrapper the "trojan" error |
+#                       fail: the wrapper fails, then the sign-in goes on | wait: the wait page
+#                       never ends ("Refreshing …" every FAKE_OC_REFRESH seconds, default 0.05)
+#   FAKE_OC_DENY        an error-only answer with this text
+#   FAKE_OC_NOSTRAP     "1": COOKIE is the bare token
+#   FAKE_OC_REDIRECT    host[:port] of the cluster member the init is redirected to
+STRAPKEY = base64.b64encode((hashlib.sha256(b"fake strap").digest() * 4)[:121]).decode()
+WEBVPN = "835278264@921600@1221512527@6B9E0C1D2E3F4A5B6C7D8E9F0A1B2C3D4E5F6A7B"
+
+
+def anyconnect_auth():
+    user = opt("--user") or opt("-u")
+    path = url.split("://", 1)[1].split("/", 1)[1] if url.count("/") > 2 else ""
+    groups = [g for g in E("FAKE_OC_GROUPS", "").split("|") if g]
+    want_user, want_pw = E("FAKE_OC_USER", "alice"), E("FAKE_OC_PASSWORD", "secret")
+    codes = (E("FAKE_OC_CODE", "123456"), "push")
+    message = "Please enter your username and password."
+    cur = {"host": host, "hp": hostport}
+
+    def connect(h, hp):
+        port = hp.rsplit(":", 1)[1] if hp.count(":") == 1 else "443"
+        err(f"POST https://{hp}/{path}")
+        err(f"Connected to 203.0.113.10:{port}")
+        if E("FAKE_OC_KEYPASS") and opt("--sslkey"):
+            pem = E("FAKE_OC_KEYFMT") == "pem"
+            while ask("Enter PEM pass phrase:" if pem else "Enter PKCS#8 pass phrase:",
+                      hidden=True) != E("FAKE_OC_KEYPASS"):
+                err("Decrypting PEM key failed" if pem else "Failed to decrypt PKCS#8 certificate file")
+        if opt("--certificate"):
+            err("Using client certificate 'client'")
+        err(f"SSL negotiation with {h}")
+        if not tls(False):
+            err(f"Failed to open HTTPS connection to {h}")
+            err("Failed to complete authentication")
+            sys.exit(1)
+        err(f"Connected to HTTPS on {h} with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(ECDSA-SECP256R1-SHA256)-(AES-256-GCM)")
+
+    def post():
+        err(f"POST https://{cur['hp']}/{path}")
+
+    connect(host, hostport)
+    if E("FAKE_OC_REDIRECT"):
+        err("Got HTTP response: HTTP/1.1 302 Found")
+        hp2 = E("FAKE_OC_REDIRECT")
+        cur.update(hp=hp2, host=hp2.rsplit(":", 1)[0] if hp2.count(":") == 1 else hp2)
+        connect(cur["host"], cur["hp"])
+    cc = E("FAKE_OC_CLIENTCERT")
+    if cc == "required" and not opt("--certificate"):
+        err("Server requested SSL client certificate; none was configured")
+        post()
+        err("XML POST enabled")
+        err("Failed to complete authentication")
+        return 1
+    if cc == "rejected" and opt("--certificate"):
+        err("Server requested SSL client certificate after one was provided")
+        err("Failed to complete authentication")
+        return 1
+    csd = E("FAKE_OC_CSD")
+    if csd:
+        wrapper = opt("--csd-wrapper")
+        if not wrapper:
+            if csd == "stub":
+                err("Error: Server asked us to download and run a 'Cisco Secure Desktop' trojan.")
+                err("This facility is disabled by default for security reasons, so you may wish to enable it.")
+            else:                                    # no stub sent: what 9.12 prints for an ASA
+                err("Error: Server asked us to run CSD hostscan.")
+                err("You need to provide a suitable --csd-wrapper argument.")
+            err("Failed to complete authentication")
+            return 1
+        err(f"Trying to run CSD Trojan script '{wrapper}'.")
+        if csd == "fail":
+            err(f"CSD script '{wrapper}' returned non-zero status: 1")
+            err("Authentication may fail. If your script is not returning zero, fix it.")
+            err("Future versions of openconnect will abort on this error.")
+        else:
+            err(f"CSD script '{wrapper}' completed successfully.")
+        err(f"GET https://{cur['hp']}/+CSCOE+/sdesktop/wait.html")
+        while csd == "wait":
+            err(f"Refreshing +CSCOE+/sdesktop/wait.html after 1 second...")
+            time.sleep(float(E("FAKE_OC_REFRESH", "0.05")))
+        post()
+        if csd == "fail":
+            err("XML POST enabled")
+            err("Login denied. Your environment does not meet the access criteria defined by your administrator.")
+            err("Failed to complete authentication")
+            return 1
+    err("XML POST enabled")
+    if E("FAKE_OC_DENY"):
+        err(E("FAKE_OC_DENY"))
+        err("Failed to complete authentication")
+        return 1
+    if cc == "required" and E("FAKE_OC_AAA") != "1":
+        return success(cur)
+    group = ""
+    if groups:
+        sso_all = E("FAKE_OC_SSO") and not E("FAKE_OC_SSO_GROUP")
+        err("Please complete the authentication process in the AnyConnect Login window."
+            if sso_all else message)
+
+        def match(answer):
+            exact = [g for g in groups if g.lower() == answer.lower()]
+            part = [g for g in groups if g.lower().startswith(answer.lower())] if answer else []
+            if exact or len(part) == 1:
+                return (exact or part)[0]
+            err(f'Auth choice "{answer}" ' + ("matches multiple options" if len(part) > 1 else "not available"))
+            return None
+
+        given = opt("--authgroup")
+        group = match(given) if given else None
+        while group is None:
+            label = f"GROUP: [{'|'.join(groups)}]:"
+            if len(groups) == 1:
+                err(label + groups[0])
+                group = groups[0]
+                break
+            group = match(ask(label))
+        post()                                       # NEWGROUP: the form again for that group
+        err("XML POST enabled")
+    sso = E("FAKE_OC_SSO") and (not E("FAKE_OC_SSO_GROUP") or group == E("FAKE_OC_SSO_GROUP"))
+    if sso:
+        err("Please complete the authentication process in the AnyConnect Login window.")
+        browser = opt("--external-browser")
+        if E("FAKE_OC_SSO") == "external":
+            if browser:
+                subprocess.Popen([browser, f"https://{cur['hp']}/+CSCOE+/saml/sp/login?tg=1"],
+                                 stdout=sys.stderr.fileno(), stdin=subprocess.DEVNULL)
+            while True:                              # accept() on [::1]:29786 until killed
+                time.sleep(1)
+        err("No SSO handler")
+        err("Failed to complete authentication")
+        return 1
+    err(message)
+    second = E("FAKE_OC_2FA")
+    while True:
+        u = user or ask("Username:")
+        p = ask("Password:", hidden=True)
+        s2 = ask("Second Password:", hidden=True) if second == "second" else None
+        post()
+        ok = u == want_user and p == want_pw and (second != "second" or s2 in codes)
+        if ok and second == "challenge":
+            for line in ("Please select your second authentication method [num]:", "1 - Push",
+                         "2 - Phone call", "3 - SMS passcodes", "Enter '0' to abort."):
+                err(line)
+            s2 = ask("Response:", hidden=True)
+            post()
+            ok = s2 in codes
+        if ok and s2 == "push" and E("FAKE_OC_PUSH_DELAY"):
+            time.sleep(float(E("FAKE_OC_PUSH_DELAY")))
+        if ok:
+            return success(cur)
+        err("Login failed.")
+        err(message)
+
+
+def success(cur):
+    # FAKE_OC_NOSTRAP: the bare token, as with --no-external-auth
+    cookie = WEBVPN if E("FAKE_OC_NOSTRAP") == "1" else f"openconnect_strapkey={STRAPKEY}; webvpn={WEBVPN}"
+    print(f"COOKIE='{cookie}'")
+    print("HOST='203.0.113.10'")                     # the real one prints the address here
+    print(f"CONNECT_URL='https://{cur['hp']}/'")
+    print(f"FINGERPRINT='{PIN}'")
+    if E("FAKE_OC_NORESOLVE") == "1":
+        print("RESOLVE=", end="")
+    else:
+        h = cur["host"]
+        print(f"RESOLVE='{h}:{h if h.replace('.', '').isdigit() else '203.0.113.10'}'")
+    sys.stdout.flush()
+    return 0
+# --- end of anyconnect sign-in mode ---
+
+
 # ------------------------------------------------------------------ --authenticate
+if "--authenticate" in args and proto == "anyconnect":
+    sys.exit(anyconnect_auth())
 if "--authenticate" in args:
     err(f"GET {url}")
     err(f"Connected to 203.0.113.10:{hostport.rsplit(':', 1)[-1] if hostport.count(':') == 1 else 443}")
@@ -179,10 +375,132 @@ if "--authenticate" in args:
     sys.stdout.flush()
     sys.exit(0)
 
+# --- anyconnect connect mode ---
+# (owned by the root helper's tests; the rest of this file belongs to the sign-in tests)
+# openconnect 9.12 --protocol=anyconnect --cookie-on-stdin, as cstp.c logs it. Knobs:
+#   FAKE_OC_BADCOOKIE  "1" (or "bad" in the cookie): CONNECT gets 401, "Cookie was rejected", rc 2
+#   FAKE_OC_503        X-Reason of a 503 reply: "VPN service unavailable; reason: …", rc 1
+#   FAKE_OC_DISCONNECT "1": the gateway sends DISCONNECT ('Idle timeout') shortly after connecting
+#   FAKE_OC_DTLSDPD    "1": a "DTLS Dead Peer Detection detected dead peer!" while up (DTLS only)
+#   FAKE_OC_RECONNECT  "1": CSTP dead peer, then a successful reconnect (script "reconnect")
+#   FAKE_OC_BANNER     the login banner (CISCO_BANNER in the script environment)
+#   FAKE_OC_COOKIE_FILE  if set, the cookie line is written there (to check what arrived)
+def anyconnect_connect():
+    cookie = sys.stdin.readline().rstrip("\n")
+    if E("FAKE_OC_COOKIE_FILE"):
+        with open(E("FAKE_OC_COOKIE_FILE"), "w") as f:
+            f.write(cookie)
+    port = hostport.rsplit("]:" if hostport.startswith("[") else ":", 1)[1] \
+        if ("]:" in hostport if hostport.startswith("[") else hostport.count(":") == 1) else "443"
+    gw = host if host.replace(".", "").isdigit() else "203.0.113.10"
+    ts(f"Connected to {gw}:{port}")
+    ts(f"SSL negotiation with {host}")
+    if not cookie:
+        err("Failed to complete authentication")
+        return 1
+    if not tls(True):
+        err("Creating SSL connection failed")
+        ts("Unknown error; exiting.", sys.stderr)
+        return 1
+    ts(f"Connected to HTTPS on {host} with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)")
+    if E("FAKE_OC_BADCOOKIE") == "1" or "bad" in cookie:
+        ts("Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized", sys.stderr)
+        err("Creating SSL connection failed")          # 9.12: a bare fprintf, no time stamp
+        ts("Cookie was rejected by server; exiting.", sys.stderr)
+        return 2
+    if E("FAKE_OC_503"):
+        ts(f"VPN service unavailable; reason: {E('FAKE_OC_503')}", sys.stderr)
+        err("Creating SSL connection failed")
+        ts("Unknown error; exiting.", sys.stderr)
+        return 1
+    ip = E("FAKE_OC_IP", "10.212.134.200")
+    dns = E("FAKE_OC_DNS", "10.0.0.53").split()
+    dom = E("FAKE_OC_DOMAIN", "corp.example")
+    split = E("FAKE_OC_SPLIT", "").split()
+    ts("Got CONNECT response: HTTP/1.1 200 OK")
+    ts("CSTP connected. DPD 30, Keepalive 20")
+    ts("DTLS initialised. DPD 30, Keepalive 20")
+    ts(f"Configured as {ip}, with SSL connected and DTLS in progress")
+    env = dict(os.environ, TUNDEV=opt("-i") or opt("--interface") or "tun0", VPNGATEWAY=gw,
+               VPNPID=str(os.getpid()), LOG_LEVEL="2", INTERNAL_IP4_MTU="1406",
+               INTERNAL_IP4_ADDRESS=ip, INTERNAL_IP4_NETMASK="255.255.255.0",
+               INTERNAL_IP4_DNS=" ".join(dns), CISCO_DEF_DOMAIN=dom, IDLE_TIMEOUT="1800")
+    if E("FAKE_OC_BANNER"):
+        env["CISCO_BANNER"] = E("FAKE_OC_BANNER")
+    if split:
+        env["CISCO_SPLIT_INC"] = str(len(split))
+        for i, r in enumerate(split):
+            a, m = r.split("/")
+            env[f"CISCO_SPLIT_INC_{i}_ADDR"] = a
+            env[f"CISCO_SPLIT_INC_{i}_MASK"] = m
+            env[f"CISCO_SPLIT_INC_{i}_MASKLEN"] = str(
+                bin(int.from_bytes(bytes(map(int, m.split("."))), "big")).count("1"))
+    if "--disable-ipv6" not in args:
+        env.update(INTERNAL_IP6_NETMASK="fd00:1::5/64", INTERNAL_IP6_ADDRESS="fd00:1::5")
+    script = opt("--script") or opt("-s")
+
+    def run(reason):
+        if not script:
+            return
+        r = subprocess.run(["/bin/sh", "-c", script], env=dict(env, reason=reason))
+        if r.returncode > 0:
+            ts(f"Script '{script}' returned error {r.returncode}", sys.stderr)
+        elif r.returncode < 0:
+            ts(f"Script '{script}' exited abnormally ({-r.returncode:x})", sys.stderr)
+
+    got = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, f: got.append(n))
+    run("pre-init")
+    run("connect")
+    ts("Established DTLS connection (using GnuTLS). Ciphersuite (DTLS1.2)-(ECDHE-RSA)-(AES-256-GCM).")
+    events = []
+    if E("FAKE_OC_DTLSDPD") == "1":
+        events.append((0.4, "dtlsdpd"))
+    if E("FAKE_OC_RECONNECT") == "1":
+        events.append((0.8, "reconnect"))
+    if E("FAKE_OC_DISCONNECT") == "1":
+        events.append((1.2, "disconnect"))
+    t0 = time.time()
+    while not got and time.time() < t0 + 3600:
+        time.sleep(0.05)
+        while events and time.time() - t0 >= events[0][0]:
+            what = events.pop(0)[1]
+            if what == "dtlsdpd":
+                ts("DTLS Dead Peer Detection detected dead peer!", sys.stderr)
+                ts("DTLS handshake failed: Resource temporarily unavailable, try again.", sys.stderr)
+            elif what == "reconnect":
+                ts("CSTP Dead Peer Detection detected dead peer!", sys.stderr)
+                run("attempt-reconnect")
+                ts(f"Connected to {gw}:{port}")
+                ts(f"SSL negotiation with {host}")
+                ts(f"Connected to HTTPS on {host} with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)")
+                time.sleep(0.3)
+                ts("Got CONNECT response: HTTP/1.1 200 OK")
+                ts("CSTP connected. DPD 30, Keepalive 20")
+                run("reconnect")
+            elif what == "disconnect":
+                ts("Received server disconnect: 00 'Idle timeout'", sys.stderr)
+                run("disconnect")
+                ts("Session terminated by server; exiting.", sys.stderr)
+                return 1
+    if got and got[0] == signal.SIGHUP:
+        run("disconnect")
+        ts("User detached from session (SIGHUP); exiting.")
+        return 0
+    ts("Send BYE packet: Aborted by caller")
+    run("disconnect")
+    ts("User cancelled (SIGINT/SIGTERM); exiting.")
+    return 0
+# --- end of anyconnect connect mode ---
+
+
 # ------------------------------------------------------------------ connect mode
 if "--cookie-on-stdin" not in args:
     err("Failed to complete authentication")
     sys.exit(1)
+if proto == "anyconnect":                   # (see "anyconnect connect mode" above)
+    sys.exit(anyconnect_connect())
 cookie = sys.stdin.readline().strip()
 ts(f"GET https://{hostport}/" + ("vdesk/vpn/index.php3?outform=xml&client_version=2.0"
                                  if proto == "f5" else "remote/fortisslvpn_xml?dual_stack=1"))

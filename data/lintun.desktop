@@ -2,11 +2,11 @@
 Type=Application
 Name=Lintun
 GenericName=VPN Manager
-Comment=VPN GUI for Linux: OpenVPN, FortiGate SSL VPN, F5 BIG-IP and FortiGate IPsec
+Comment=VPN GUI for Linux: OpenVPN, FortiGate SSL VPN, F5 BIG-IP, FortiGate IPsec and Cisco AnyConnect
 Exec=lintun %F
 Icon=lintun
 Terminal=false
 Categories=Network;Security;Qt;
-Keywords=vpn;openvpn;fortigate;fortinet;forticlient;f5;big-ip;ipsec;sslvpn;tunnel;network;
+Keywords=vpn;openvpn;fortigate;fortinet;forticlient;f5;big-ip;ipsec;sslvpn;cisco;anyconnect;secure client;tunnel;network;
 MimeType=application/x-openvpn-profile;
 StartupNotify=false

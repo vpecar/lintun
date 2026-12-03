@@ -61,7 +61,7 @@ need() {   # need PACKAGE FILE...: PACKAGE is missing unless one of the FILEs ex
   case " $MISSING " in *" $pkg "*) ;; *) MISSING="${MISSING:+$MISSING }$pkg" ;; esac
   return 1
 }
-FORTI_SSL=1; FORTI_OFV=1; F5=1; IPSEC=1; SSO=1
+FORTI_SSL=1; FORTI_OFV=1; F5=1; IPSEC=1; SSO=1; CISCO_SSO=1; HOSTSCAN=1
 need openconnect /usr/sbin/openconnect /usr/bin/openconnect || { FORTI_SSL=0; F5=0; }
 need vpnc-scripts /usr/share/vpnc-scripts/vpnc-script || { FORTI_SSL=0; F5=0; }
 need openfortivpn /usr/bin/openfortivpn || FORTI_OFV=0
@@ -71,7 +71,11 @@ need libstrongswan-standard-plugins /usr/lib/ipsec/plugins/libstrongswan-openssl
 need libcharon-extauth-plugins /usr/lib/ipsec/plugins/libstrongswan-xauth-generic.so || IPSEC=0
 need libcharon-extra-plugins /usr/lib/ipsec/plugins/libstrongswan-eap-identity.so || IPSEC=0
 need iproute2 /usr/sbin/ip /usr/bin/ip /sbin/ip /bin/ip || { FORTI_SSL=0; FORTI_OFV=0; F5=0; IPSEC=0; }
-# DNS for FortiGate / F5 tunnels is set per tunnel with resolvectl.
+# The optional Cisco HostScan report is sent by openconnect's csd-post.sh, which uses curl
+# (and xmlstarlet for a complete report).
+need curl /usr/bin/curl || HOSTSCAN=0
+need xmlstarlet /usr/bin/xmlstarlet || HOSTSCAN=0
+# DNS for FortiGate / F5 / Cisco tunnels is set per tunnel with resolvectl.
 need systemd-resolved /usr/bin/resolvectl || true
 # The single sign-on (SAML) window runs on the system Python with GTK 3 and WebKitGTK.
 if ! /usr/bin/python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1'); gi.require_version('Soup', '3.0')" 2>/dev/null; then
@@ -80,15 +84,22 @@ if ! /usr/bin/python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.requir
     case " $MISSING " in *" $pkg "*) ;; *) MISSING="${MISSING:+$MISSING }$pkg" ;; esac
   done
 fi
+# Cisco single sign-on also needs python3-cryptography on the system Python.
+if ! /usr/bin/python3 -c "import cryptography.hazmat.primitives.asymmetric.ec" 2>/dev/null; then
+  CISCO_SSO=0
+  case " $MISSING " in *" python3-cryptography "*) ;; *) MISSING="${MISSING:+$MISSING }python3-cryptography" ;; esac
+fi
 if [ -n "$MISSING" ]; then
   {
     echo "Note: some programs for the non-OpenVPN VPN types are not installed:"
-    [ "$FORTI_SSL" = 1 ] || echo "  - FortiGate SSL VPN and F5 BIG-IP need openconnect (9.12 or newer) and vpnc-scripts"
+    [ "$FORTI_SSL" = 1 ] || echo "  - FortiGate SSL VPN, F5 BIG-IP and Cisco AnyConnect need openconnect (9.12 or newer) and vpnc-scripts"
     [ "$FORTI_OFV" = 1 ] || echo "  - the openfortivpn option for FortiGate needs openfortivpn and ppp"
     [ "$IPSEC" = 1 ] || echo "  - FortiGate IPsec needs charon-cmd and the strongSwan plugins"
     [ "$SSO" = 1 ] || echo "  - single sign-on (SAML) needs Python GTK 3 and WebKitGTK"
+    [ "$CISCO_SSO" = 1 ] || echo "  - single sign-on for Cisco AnyConnect also needs python3-cryptography"
+    [ "$HOSTSCAN" = 1 ] || echo "  - the Cisco HostScan report needs curl and xmlstarlet"
     command -v resolvectl >/dev/null 2>&1 || [ -e /usr/bin/resolvectl ] || \
-      echo "  - VPN DNS for FortiGate and F5 needs systemd-resolved (resolvectl)"
+      echo "  - VPN DNS for FortiGate, F5 and Cisco needs systemd-resolved (resolvectl)"
     echo "OpenVPN works without them. To install them:"
     echo "  sudo apt install $MISSING"
   } >&2
@@ -108,8 +119,8 @@ install -m 755 bin/lintun "$SHARE/bin/lintun"
 # g+w too), and make sure the programs stay runnable.
 chmod go-w "$SHARE"
 chmod -R go-w "$SHARE/lintun" "$SHARE/bin"
-for f in lintun/sso/lintun-sso lintun/helper/lintun-helper lintun/helper/setup-helper.sh \
-         lintun/tunnel-script.sh lintun/dns-resolved.sh; do
+for f in lintun/sso/lintun-sso lintun/sso/lintun-ext-browser lintun/helper/lintun-helper \
+         lintun/helper/setup-helper.sh lintun/tunnel-script.sh lintun/dns-resolved.sh; do
   [ ! -f "$SHARE/$f" ] || chmod 755 "$SHARE/$f"
 done
 [ ! -f "$SHARE/lintun/helper/charon-cmd.conf" ] || chmod 644 "$SHARE/lintun/helper/charon-cmd.conf"

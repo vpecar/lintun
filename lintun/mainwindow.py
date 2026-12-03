@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import html
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSize, Qt, QTimer, QUrl
@@ -58,13 +60,17 @@ _ROUTES.update({page: (top, n) for top, tabs in _TABS.items() for n, (page, _, _
 LICENSE_DIR = Path(__file__).resolve().parent / 'licenses'
 
 # VPN types offered on Configuration -> VPN (key, label on the Type selector).
-VPN_TYPES = (('openvpn', 'OpenVPN'), ('fortinet', 'FortiGate'), ('f5', 'F5 BIG-IP'),
-             ('fortinet-ipsec', 'FortiGate IPsec'))
+# 'fortigate' is a group: its tabs (FORTIGATE_TABS) choose SSL VPN or IPsec.
+VPN_TYPES = (('openvpn', 'OpenVPN'), ('fortigate', 'FortiGate'), ('f5', 'F5 BIG-IP'),
+             ('cisco', 'Cisco'))
+FORTIGATE_TABS = (('fortinet', 'SSL VPN'), ('fortinet-ipsec', 'IPsec'))
 # Which rows of the manual form each non-OpenVPN type shows (see _sync_tunnel_form).
 _TUNNEL_ROWS = {
     'fortinet': {'name', 'server', 'auth', 'username', 'otp', 'realm', 'cert', 'key', 'engine', 'traffic',
                  'networks', 'dns'},
     'f5': {'name', 'server', 'auth', 'username', 'cert', 'key', 'traffic', 'networks', 'dns'},
+    'cisco': {'name', 'server', 'auth', 'username', 'authgroup', 'usergroup', 'cert', 'key', 'csd',
+              'useragent', 'traffic', 'networks', 'dns'},
     'fortinet-ipsec': {'name', 'server', 'ike', 'username', 'psk', 'localid', 'otp_ipsec', 'traffic',
                        'networks', 'ikeprop', 'espprop', 'dnsnote'},
 }
@@ -116,6 +122,15 @@ def _header(title: str, subtitle: str):
     box.addWidget(s)
     return box, t, s
 
+
+
+def notify_text(text: str) -> str:
+    """Text for a desktop notification: notification servers may render markup in the
+    body (links, images), and error text can come from the gateway, so drop control and
+    format characters (e.g. bidi overrides) and escape the markup characters."""
+    text = "".join(c for c in str(text) if c in "\n\t" or unicodedata.category(c) not in
+                   ("Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"))
+    return html.escape(text[:1000], quote=False)
 
 class MainWindow(QWidget):
     def __init__(self, store: ProfileStore):
@@ -278,7 +293,8 @@ class MainWindow(QWidget):
         t.setAlignment(Qt.AlignCenter)
         el.addWidget(t)
         s = QLabel('Import the .ovpn file you got from your VPN provider or company,\n'
-                   'or simply drop it onto this window. For FortiGate or F5 BIG-IP, set it up manually.')
+                   'or simply drop it onto this window.\n'
+                   'For FortiGate, F5 BIG-IP or Cisco AnyConnect, set it up manually.')
         s.setObjectName('muted')
         s.setAlignment(Qt.AlignCenter)
         el.addWidget(s)
@@ -572,14 +588,22 @@ class MainWindow(QWidget):
         # --- type of VPN: decides which cards and fields are shown
         tc, tcl = card()
         tcl.setContentsMargins(22, 14, 22, 14)
-        tr = QHBoxLayout()
-        tr.setSpacing(18)
+        tr = QGridLayout()
+        tr.setHorizontalSpacing(18)
+        tr.setVerticalSpacing(4)
         tl = QLabel('Type of VPN')
         tl.setObjectName('cardtitle')
         self.f_type = Segmented(list(VPN_TYPES))
-        self.f_type.changed.connect(self._type_changed)
-        tr.addWidget(tl)
-        tr.addWidget(self.f_type, 1)
+        self.f_type.changed.connect(self._kind_changed)
+        tr.addWidget(tl, 0, 0)
+        tr.addWidget(self.f_type, 0, 1)
+        tr.setColumnStretch(1, 1)
+        # FortiGate: SSL VPN | IPsec tabs, under the type buttons.
+        self.f_forti = Segmented(list(FORTIGATE_TABS), kind='tab')
+        self.f_forti.changed.connect(self._kind_changed)
+        self.f_forti_row = self.f_forti
+        self.f_forti.hide()
+        tr.addWidget(self.f_forti, 1, 1)
         tcl.addLayout(tr)
         il.addWidget(tc)
 
@@ -758,6 +782,7 @@ class MainWindow(QWidget):
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(8)
         self.n_server = field('vpn.example.com')
+        self.n_server.editingFinished.connect(self._split_server_path)
         self.n_port = field('443')
         self.n_port.setText('443')
         self.n_port.setFixedWidth(84)
@@ -795,6 +820,14 @@ class MainWindow(QWidget):
         self.n_realm = field('optional')
         add('realm', 'Realm', self.n_realm, 'Only if your FortiGate uses realms (the part after the '
                                             'address in the web portal link)')
+        self.n_group = field('server’s default if empty')
+        add('authgroup', 'Group', self.n_group, 'The group (connection profile) as the server lists it, '
+                                                'e.g. Employees. Empty: the server’s default group; if it '
+                                                'has none that signs in this way, you choose one when '
+                                                'connecting, and Lintun remembers your choice.')
+        self.n_usergroup = field('optional')
+        add('usergroup', 'Group URL path', self.n_usergroup,
+            'Only if your address has a path, e.g. vpn.example.com/employees → employees')
         self.n_cert = FileField('Choose your client certificate', 'client.crt', pem)
         add('cert', 'Client certificate', self.n_cert)
         self.n_key = FileField('Choose your private key', 'client.key', pem)
@@ -819,6 +852,15 @@ class MainWindow(QWidget):
                                      'The code is sent together with your password, as FortiGate expects. '
                                      'Not yet tested with every FortiGate setup.')
         add_wide('otp_ipsec', self.n_otp_ipsec)
+        self.n_csd = SwitchRow('Send HostScan report',
+                               'Only if the server requires a HostScan (posture) check. openconnect’s '
+                               'csd-post.sh sends a generic report (to port 443 only); it does not '
+                               'scan this computer.')
+        add_wide('csd', self.n_csd)
+        self.n_useragent = field('advanced, optional – openconnect’s own by default')
+        add('useragent', 'User agent', self.n_useragent,
+            'Advanced: only if the server refuses openconnect. Sent as the client’s name '
+            '(plain ASCII, at most 128 characters).')
         self.n_traffic = Segmented(list(TRAFFIC_OPTIONS))
         self.n_traffic.changed.connect(lambda _k: self._sync_tunnel_form())
         add('traffic', 'Traffic', self.n_traffic, 'Which of your traffic goes through this VPN')
@@ -848,6 +890,24 @@ class MainWindow(QWidget):
         add_wide('dnsnote', note)
         return w
 
+    def form_kind(self) -> str:
+        """The profile kind the VPN page is set to (FortiGate: the chosen tab)."""
+        kind = self.f_type.value()
+        return self.f_forti.value() if kind == 'fortigate' else kind
+
+    def set_form_kind(self, kind: str):
+        """Select a profile kind on the VPN page (FortiGate kinds select the matching tab)."""
+        if kind in dict(FORTIGATE_TABS):
+            self.f_forti.set_value(kind)
+            self.f_type.set_value('fortigate')
+        else:
+            self.f_type.set_value(kind)
+        self._kind_changed()
+
+    def _kind_changed(self, *_):
+        self.f_forti_row.setVisible(self.f_type.value() == 'fortigate')
+        self._type_changed(self.form_kind())
+
     def _type_changed(self, kind: str):
         openvpn = kind == 'openvpn'
         # Carry the name and server over, so switching type does not lose typing.
@@ -864,7 +924,7 @@ class MainWindow(QWidget):
 
     def _sync_tunnel_form(self, *_):
         """Show the rows that apply to the chosen type and options."""
-        kind = self.f_type.value()
+        kind = self.form_kind()
         if kind == 'openvpn':
             return
         rows = set(_TUNNEL_ROWS[kind])
@@ -883,6 +943,8 @@ class MainWindow(QWidget):
             # openconnect asks for a token code itself when the gateway wants one.
             if kind == 'fortinet' and self.n_engine.value() != 'openfortivpn':
                 rows.discard('otp')
+            if auth == 'saml':
+                rows.discard('csd')          # the single sign-on window cannot send one
             self.n_user.setPlaceholderText('optional, asked when connecting')
         if self.n_traffic.value() != 'split':
             rows.discard('networks')
@@ -895,8 +957,47 @@ class MainWindow(QWidget):
             for wdg in widgets:
                 wdg.setVisible(key in rows)
 
+    @staticmethod
+    def _server_and_path(text: str) -> tuple[str, str, str]:
+        """“https://vpn.example.com:8443/employees” → (“vpn.example.com”, “8443”, “employees”);
+        the port is '' when the address has none. [IPv6] brackets are removed."""
+        text = text.strip()
+        m = re.match(r'(?i)https?://', text)
+        if m:
+            text = text[m.end():]
+        hostport, _, path = text.partition('/')
+        host, port = hostport, ''
+        m = re.fullmatch(r'\[([0-9A-Fa-f:.]+)\](?::([0-9]{1,5}))?', hostport)
+        if m:
+            host, port = m.group(1), m.group(2) or ''
+        elif hostport.count(':') == 1:
+            h, _, p = hostport.partition(':')
+            if p.isdigit() and len(p) <= 5:
+                host, port = h, p
+        return host, port, path.strip('/')
+
+    def _split_server_path(self):
+        """Cisco: a pasted address (https://host[:port]/group-path) goes into its fields.
+        A path that differs from the Group URL path already typed is left in Server (the
+        form then asks which one is meant)."""
+        if self.form_kind() != 'cisco':
+            return
+        text = self.n_server.text().strip()
+        host, port, path = self._server_and_path(text)
+        if not host or '/' in path:
+            return
+        if path:
+            current = self.n_usergroup.text().strip().strip('/')
+            if current and current != path:
+                return
+            self.n_usergroup.setText(path)
+        if port:
+            self.n_port.setText(port)
+        if host != text:
+            self.n_server.setText(host)
+
     def _create_clicked(self):
-        if self.f_type.value() == 'openvpn':
+        if self.form_kind() == 'openvpn':
             self.create_profile()
         else:
             self.create_tunnel_profile()
@@ -904,10 +1005,17 @@ class MainWindow(QWidget):
     def tunnel_form_data(self) -> tuple[dict, str, str, str | None]:
         """The manual form as (tunnel.json dict, cert path, key path, psk or None).
         Raises ValueError with a message for the form's error bar."""
-        kind = self.f_type.value()
+        kind = self.form_kind()
         ipsec = kind == 'fortinet-ipsec'
         if not self.n_name.text().strip():
             raise ValueError('Give the profile a name, e.g. “Office”.')
+        if kind == 'cisco':
+            self._split_server_path()
+            _h, _p, path = self._server_and_path(self.n_server.text())
+            current = self.n_usergroup.text().strip().strip('/')
+            if path and '/' not in path and current and current != path:
+                raise ValueError(f'The server address has the group path “{path}”, but Group URL path '
+                                 f'says “{current}”. Keep one of them.')
         host = self.n_server.text().strip()
         if not host:
             raise ValueError('Enter the server address, e.g. vpn.example.com.')
@@ -950,6 +1058,11 @@ class MainWindow(QWidget):
             'routing': {'mode': mode, 'networks': networks},
             'dns': self.n_dns.isChecked() and not ipsec,
         }
+        if kind == 'cisco':
+            data.update(authgroup=self.n_group.text().strip(),
+                        usergroup=self.n_usergroup.text().strip().strip('/'),
+                        useragent=self.n_useragent.text().strip(),
+                        csd=self.n_csd.isChecked() and auth != 'saml')
         psk = None
         if ipsec:
             ike = self.n_ike.value()
@@ -983,7 +1096,8 @@ class MainWindow(QWidget):
 
     def _clear_form(self):
         for e in (self.f_name, self.f_server, self.n_name, self.n_server, self.n_user, self.n_psk,
-                  self.n_localid, self.n_realm, self.n_ike_proposal, self.n_esp_proposal):
+                  self.n_localid, self.n_realm, self.n_ike_proposal, self.n_esp_proposal, self.n_group,
+                  self.n_usergroup, self.n_useragent):
             e.clear()
         self.n_port.setText('443')
         self.n_networks.clear()
@@ -995,6 +1109,7 @@ class MainWindow(QWidget):
         self.n_traffic.set_value('split')
         self.n_otp.setChecked(False)
         self.n_otp_ipsec.setChecked(False)
+        self.n_csd.setChecked(False)
         self.n_dns.setChecked(True)
         self.n_psk_remember.setChecked(True)
         self._sync_tunnel_form()
@@ -1079,7 +1194,7 @@ class MainWindow(QWidget):
         col.addWidget(v)
         col.addSpacing(6)
         d = QLabel('A free and open-source graphical front end for VPN connections on Linux: OpenVPN, '
-                   'FortiGate SSL VPN, FortiGate IPsec and F5 BIG-IP. '
+                   'FortiGate SSL VPN, FortiGate IPsec, F5 BIG-IP and Cisco AnyConnect. '
                    'Licensed under the GNU General Public License v3.0 or later.')
         d.setWordWrap(True)
         col.addWidget(d)
@@ -1172,7 +1287,8 @@ class MainWindow(QWidget):
              'controls it. OpenVPN is a registered trademark of OpenVPN Inc. This project is not '
              'affiliated with OpenVPN Inc.', 'https://openvpn.net/community/'),
             ('openconnect', '', 'LGPL-2.1', None,
-             'Not included. Used for FortiGate SSL VPN and F5 BIG-IP connections when installed.',
+             'Not included. Used for FortiGate SSL VPN, F5 BIG-IP and Cisco AnyConnect connections '
+             'when installed.',
              'https://www.infradead.org/openconnect/'),
             ('openfortivpn', '', 'GPL-3.0', None,
              'Not included. Optional program for FortiGate SSL VPN connections.',
@@ -1181,7 +1297,8 @@ class MainWindow(QWidget):
              'Not included. Used for FortiGate IPsec connections when installed.', 'https://strongswan.org'),
             ('Trademarks', '', 'Notice', None,
              'Fortinet, FortiGate and FortiToken are trademarks of Fortinet, Inc. F5 and BIG-IP are trademarks '
-             'of F5, Inc. OpenVPN is a registered trademark of OpenVPN Inc. All trademarks belong to their '
+             'of F5, Inc. Cisco, AnyConnect and Cisco Secure Client are trademarks of Cisco Systems, Inc. '
+             'OpenVPN is a registered trademark of OpenVPN Inc. All trademarks belong to their '
              'owners. This project is not affiliated with or endorsed by any of them.', None),
         )
         for name, version, lic, fname, text, url in items:
@@ -1248,7 +1365,7 @@ class MainWindow(QWidget):
         # The other VPN programs: listed when installed or when a profile needs them.
         used = self._engines_in_use()
         for finder, name, what, install in (
-                ('find_openconnect', 'openconnect', 'FortiGate SSL VPN and F5 BIG-IP',
+                ('find_openconnect', 'openconnect', 'FortiGate SSL VPN, F5 BIG-IP and Cisco AnyConnect',
                  'sudo apt install openconnect vpnc-scripts'),
                 ('find_openfortivpn', 'openfortivpn', 'FortiGate SSL VPN (alternative program)',
                  'sudo apt install openfortivpn ppp'),
@@ -1529,7 +1646,7 @@ class MainWindow(QWidget):
                 used.add('openvpn')
             elif kind == 'fortinet-ipsec':
                 used.add('charon-cmd')
-            elif kind == 'f5':
+            elif kind in ('f5', 'cisco'):
                 used.add('openconnect')
             else:
                 conn = self.connections.get(prof.id)
@@ -1550,8 +1667,9 @@ class MainWindow(QWidget):
         if (not self.store.profiles or 'openvpn' in used) and not find_openvpn():
             problems.append('OpenVPN is not installed. Install it with:  sudo apt install openvpn')
         if 'openconnect' in used and not _tool('find_openconnect'):
-            problems.append('openconnect is not installed. It is needed for FortiGate SSL VPN and F5 BIG-IP '
-                            'profiles. Install it with:  sudo apt install openconnect vpnc-scripts')
+            problems.append('openconnect is not installed. It is needed for FortiGate SSL VPN, F5 BIG-IP and '
+                            'Cisco AnyConnect profiles. Install it with:  sudo apt install openconnect '
+                            'vpnc-scripts')
         if 'openfortivpn' in used and not _tool('find_openfortivpn'):
             problems.append('openfortivpn is not installed. Install it with:  sudo apt install openfortivpn ppp')
         if 'charon-cmd' in used and not _tool('find_charon_cmd'):
@@ -1579,9 +1697,11 @@ class MainWindow(QWidget):
         conn.challengeRequested.connect(lambda e, t, pid=pid: self._on_challenge(pid, e, t), Q)
         conn.openUrlRequested.connect(lambda url, pid=pid: self._on_open_url(pid, url), Q)
         conn.errorOccurred.connect(lambda msg, pid=pid: self._on_error(pid, msg), Q)
-        if hasattr(conn, 'formRequested'):            # FortiGate / F5 / IPsec connections
+        if hasattr(conn, 'formRequested'):            # FortiGate / F5 / Cisco / IPsec connections
             conn.formRequested.connect(lambda form, pid=pid: self._on_form(pid, form), Q)
             conn.certRequested.connect(lambda info, pid=pid: self._on_cert(pid, info), Q)
+        if hasattr(conn, 'groupChosen'):
+            conn.groupChosen.connect(lambda group, pid=pid: self._save_group(pid, group), Q)
         self.connections[pid] = conn
         return conn
 
@@ -1919,7 +2039,7 @@ class MainWindow(QWidget):
     def _notify(self, title, message, warn=False):
         if self.tray and self.store.settings.get('notifications', True):
             icon = QSystemTrayIcon.Warning if warn else QSystemTrayIcon.Information
-            self.tray.showMessage(title, message, icon, 4000)
+            self.tray.showMessage(notify_text(title), notify_text(message), icon, 4000)
 
     # --- prompts (run from queued signals, never inside the socket handler)
     def _dialog_parent(self):
@@ -2040,6 +2160,27 @@ class MainWindow(QWidget):
             conn.answer_form(form, values)
 
         self._run_prompt(pid, dlg, done)
+
+    def _save_group(self, pid, group: str):
+        """Cisco: keep the group chosen while signing in, so it is not asked again. Only
+        when the profile has none (read from disk now: the settings may have changed)."""
+        prof, conn = self.store.get(pid), self.connections.get(pid)
+        if prof is None or not group:
+            return
+        try:
+            cfg = tunnelcfg.TunnelConfig.load(prof.config)
+            if cfg.kind != 'cisco' or cfg.authgroup:
+                return
+            cfg.authgroup = group
+            self.store.update_tunnel(pid, cfg)
+        except (OSError, ValueError, AttributeError) as e:
+            line = f'[gui] Could not save the group in the profile: {e}'
+        else:
+            line = f'[gui] Saved group “{group}” in the profile'
+        if conn is not None and hasattr(conn, 'add_log'):
+            conn.add_log(line)
+        else:
+            self._on_log(pid, line)
 
     def _save_psk(self, pid, psk: str):
         try:
@@ -2207,6 +2348,7 @@ class MainWindow(QWidget):
                     new['username'] = user
                 if dlg.forget_cert is not None and dlg.forget_cert.isChecked():
                     new['servercert'] = new['trusted_cert'] = ''
+                new.update(dlg.cisco_values())
                 if new.get('kind') == 'fortinet-ipsec':
                     ike, esp = dlg.proposals()
                     new['ipsec'] = dict(new.get('ipsec') or {}, ike_proposal=ike, esp_proposal=esp)

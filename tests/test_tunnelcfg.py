@@ -13,6 +13,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from lintun import certpin  # noqa
 from lintun.paths import profiles_dir  # noqa
 from lintun.profiles import Profile, ProfileStore  # noqa
+from lintun import tunnelcfg  # noqa
 from lintun.tunnelcfg import (IpsecSettings, KIND_LABELS, KINDS, TunnelConfig,  # noqa
                               parse_networks)
 
@@ -22,6 +23,12 @@ SHA = "4a5178db2ed4de3e737b62e03592e62a9675bc5a76234f0887c87f96b9b4facc"
 
 def forti(**kw):
     base = dict(kind="fortinet", host="vpn.example.com", networks=["10.20.0.0/16"])
+    base.update(kw)
+    return TunnelConfig(**base)
+
+
+def cisco(**kw):
+    base = dict(kind="cisco", host="asa.example.com", networks=["10.20.0.0/16"])
     base.update(kw)
     return TunnelConfig(**base)
 
@@ -53,7 +60,13 @@ class ValidationTest(unittest.TestCase):
         self.assertTrue(i.ipsec.uses_psk)
         self.ok(TunnelConfig(kind="f5", host="f5.example.com", mode="full"))
         self.assertEqual(KIND_LABELS["openvpn"], "OpenVPN")
-        self.assertEqual(set(KINDS), {"fortinet", "f5", "fortinet-ipsec"})
+        self.assertEqual(set(KINDS), {"fortinet", "f5", "cisco", "fortinet-ipsec"})
+        self.assertEqual(KINDS["cisco"], "Cisco AnyConnect")
+        c = self.ok(cisco())
+        self.assertEqual((c.engine, c.port, c.authgroup, c.usergroup, c.useragent, c.csd),
+                         ("openconnect", 443, "", "", "", False))
+        self.assertEqual(tunnelcfg.OC_PROTOCOLS,
+                         {"fortinet": "fortinet", "f5": "f5", "cisco": "anyconnect"})
         self.assertEqual(forti().routing.mode, "split")
 
     def test_hosts(self):
@@ -122,6 +135,53 @@ class ValidationTest(unittest.TestCase):
         self.bad(ipsec(mode="server"), "IPsec")
         self.bad(ipsec(networks=["fd00::/8"]), "IPv4")
 
+    def test_cisco_settings(self):
+        for auth, files in (("password", {}), ("saml", {}),
+                            ("cert", dict(client_cert="client-cert.pem", client_key="client-key.pem"))):
+            self.ok(cisco(auth=auth, **files))
+        self.bad(cisco(engine="openfortivpn"))
+        self.ok(cisco(authgroup="Employees (Duo)", usergroup="employees", useragent="AnyConnect Linux_64 4.10.07061",
+                      csd=True, username="alice", servercert=PIN))
+        self.ok(cisco(authgroup="Ünïcödé group", usergroup="a.b_c~d-e", useragent="x"))
+        self.bad(cisco(authgroup="-x"), "'-'")
+        self.bad(cisco(authgroup="a\nb"), "control")
+        self.bad(cisco(authgroup="a\u200eb"), "control")
+        self.bad(cisco(authgroup="g" * 257), "long")
+        for ug in ("a/b", "/employees", "a b", ".", "..", "x" * 65, "é", "a?b", "a%2fb"):
+            self.bad(cisco(usergroup=ug), "group URL path")
+        self.ok(cisco(usergroup="..a"))
+        for ua in (" x", "x ", "-x", "a\tb", "ä", "x" * 129, "a\nb", "\x7f"):
+            self.bad(cisco(useragent=ua), "user agent")
+        self.ok(cisco(useragent="x" * 128))
+        self.bad(cisco(auth="saml", csd=True), "HostScan")
+        self.ok(cisco(auth="cert", csd=True, client_cert="client-cert.pem", client_key="client-key.pem"))
+        for kw in (dict(csd=1), dict(csd="yes"), dict(authgroup=5), dict(usergroup=None), dict(useragent=[])):
+            self.bad(cisco(**kw), "Invalid")
+        # They belong to Cisco only; the realm stays FortiGate only.
+        for kw in (dict(authgroup="g"), dict(usergroup="g"), dict(useragent="g"), dict(csd=True)):
+            self.bad(forti(**kw), "Cisco")
+            self.bad(TunnelConfig(kind="f5", host="h", mode="full", **kw), "Cisco")
+            self.bad(ipsec(**kw), "Cisco")
+        self.bad(cisco(realm="staff"), "realm")
+
+    def test_cisco_cookie(self):
+        key = "MHcCAQEEI" + "A" * 155
+        for value, want in (("abc123@x==", "webvpn=abc123@x=="),
+                            ("webvpn=835278264@921600@1221512527@6B9E", "webvpn=835278264@921600@1221512527@6B9E"),
+                            (f"openconnect_strapkey={key}; webvpn=T0k", f"openconnect_strapkey={key}; webvpn=T0k"),
+                            (f"openconnect_strapkey={key}==; webvpn=T", f"openconnect_strapkey={key}==; webvpn=T")):
+            self.assertEqual(tunnelcfg.cisco_cookie(value), want)
+        for bad in ("", "webvpn=", "webvpn=a b", "webvpn=a;b", "a;b", "webvpn=ä", "webvpn=x\n",
+                    f"openconnect_strapkey={key}", f"openconnect_strapkey={key};webvpn=x",
+                    f"webvpn=x; openconnect_strapkey={key}", "openconnect_strapkey=short; webvpn=x",
+                    f"openconnect_strapkey={key}===; webvpn=x", "webvpn=" + "a" * 3001,
+                    "SVPNCOOKIE=abc; x", "SVPNCOOKIE=abc", "MRHSession=a; F5_ST=b", "MRHSession=a",
+                    5, None):
+            with self.assertRaises(ValueError, msg=repr(bad)) as cm:
+                tunnelcfg.cisco_cookie(bad)
+            if isinstance(bad, str) and len(bad) > 3:
+                self.assertNotIn(bad[3:], str(cm.exception))         # never echoes the secret
+
     def test_parse_networks(self):
         self.assertEqual(parse_networks("10.20.1.5/16, fd00:1::1/64\n192.168.1.1;10.20.0.0/16"),
                          ["10.20.0.0/16", "fd00:1::/64", "192.168.1.1/32"])
@@ -159,6 +219,30 @@ class FileTest(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             TunnelConfig.load(self.write(data))
         return str(cm.exception)
+
+    def test_cisco_json(self):
+        c = cisco(authgroup="Staff", usergroup="staff", useragent="UA 1", csd=True, username="bob")
+        data = c.to_json()
+        self.assertEqual({k: data[k] for k in tunnelcfg.CISCO_KEYS},
+                         {"authgroup": "Staff", "usergroup": "staff", "useragent": "UA 1", "csd": True})
+        p = self.dir / "c" / "tunnel.json"
+        c.save(p)
+        self.assertEqual(TunnelConfig.load(p), c)
+        # Written only for Cisco, and refused for every other kind (an older helper
+        # would refuse them too).
+        for other in (forti(), TunnelConfig(kind="f5", host="h", mode="full"), ipsec()):
+            data = other.to_json()
+            self.assertFalse(set(tunnelcfg.CISCO_KEYS) & set(data))
+            TunnelConfig.load(self.write(data))
+            for key, value in (("authgroup", ""), ("usergroup", ""), ("useragent", ""), ("csd", False)):
+                self.assertIn(key, self.load_error({**data, key: value}))
+        # Missing keys mean the defaults (profiles written before a key existed).
+        data = cisco().to_json()
+        for key in tunnelcfg.CISCO_KEYS:
+            del data[key]
+        self.assertEqual(TunnelConfig.load(self.write(data)), cisco())
+        self.load_error({**cisco().to_json(), "csd": "false"})
+        self.load_error({**cisco(auth="saml").to_json(), "csd": True})
 
     def test_strict_json(self):
         good = forti().to_json()
@@ -360,6 +444,26 @@ class HelperParityTest(unittest.TestCase):
             out += [c(**kw)]
         out += [ip(routing={"mode": "server", "networks": []}), ip(port=443), ip(auth="saml"),
                 ip(engine="openconnect")]
+        # Cisco AnyConnect: its own keys (optional), refused for every other kind.
+        cs = dict(kind="cisco", authgroup="", usergroup="", useragent="", csd=False)
+        out += [c(**cs), c(kind="cisco"), c(**dict(cs, engine="openfortivpn")),
+                c(**dict(cs, realm="staff")), c(**dict(cs, port=8443, host="2001:db8::1"))]
+        for auth in ("password", "saml", "cert"):
+            for csd in (False, True, 1, "true", None):
+                out += [c(**dict(cs, auth=auth, csd=csd))]
+        for group in ("", "Employees", "Ünïcödé (Duo)", "-x", "a\nb", "a\u200eb", "a\ue000b", "g" * 256,
+                      "g" * 257, " lead", 5, None):
+            out += [c(**dict(cs, authgroup=group))]
+        for ug in ("", "employees", "a.b_c~d-e", ".", "..", "...", "..a", "a/b", "/x", "a b", "x" * 64,
+                   "x" * 65, "é", "a%2f", 0):
+            out += [c(**dict(cs, usergroup=ug))]
+        for ua in ("", "AnyConnect Linux_64 4.10.07061", "Open AnyConnect VPN Agent v9.12", "x" * 128,
+                   "x" * 129, " x", "x ", "-x", "x-", "a\tb", "a\x7fb", "ä", "a\u00a0b", True):
+            out += [c(**dict(cs, useragent=ua))]
+        for other in (c(), c(kind="f5"), ip()):
+            for key, value in (("authgroup", ""), ("authgroup", "g"), ("usergroup", ""),
+                               ("useragent", ""), ("csd", False), ("csd", True)):
+                out.append(dict(other, **{key: value}))
         for d in list(out):
             if "engine" in d:
                 e = dict(d)
@@ -386,6 +490,34 @@ class HelperParityTest(unittest.TestCase):
     # (it is asked when connecting and written for the helper run, see tunnel.py).
     def gui_may_accept(self, raw, helper_error):
         return helper_error == "The user name is missing."
+
+    def test_same_tables(self):
+        self.assertEqual({k: tuple(v) for k, v in tunnelcfg.ENGINES.items()}, self.H.KIND_ENGINES)
+        self.assertEqual(tunnelcfg.OC_PROTOCOLS, self.H.OC_PROTOCOLS)
+        self.assertEqual(set(tunnelcfg.CISCO_KEYS), self.H.CISCO_KEYS)
+        self.assertEqual(set(tunnelcfg.TOP_KEYS), self.H.TUNNEL_KEYS)
+        self.assertEqual(tunnelcfg.MAX_COOKIE, self.H.MAX_COOKIE)
+
+    def test_same_cisco_cookie(self):
+        """GUI and helper accept exactly the same Cisco session cookies."""
+        key = "MHcCAQEEI" + "Ab+/" * 38 + "x"
+        values = ["webvpn=x", "webvpn=" + "a" * 3000, "webvpn=" + "a" * 3001, f"openconnect_strapkey={key}; webvpn=t",
+                  f"openconnect_strapkey={key}=; webvpn=t", f"openconnect_strapkey={key}===; webvpn=t",
+                  f"openconnect_strapkey={'k' * 19}; webvpn=t", f"openconnect_strapkey={'k' * 600}; webvpn=t",
+                  f"openconnect_strapkey={'k' * 601}; webvpn=t", f"openconnect_strapkey={key}; webvpn=" + "w" * 3000,
+                  f"openconnect_strapkey={key};  webvpn=t", f"openconnect_strapkey={key}; webvpn=t; x=y",
+                  "webvpn=a=b@c", "webvpn=a b", "webvpn=a\x7f", "webvpn=ä", "webvpn=\n", "webvpn=x\n",
+                  "x=1; webvpn=t", "webvpn=t; webvpn=t", "webvpn=", "WEBVPN=x", " webvpn=x", "webvpn=x "]
+        for v in values:
+            gui = len(v) <= tunnelcfg.MAX_COOKIE and bool(tunnelcfg.CISCO_COOKIE_RE.match(v))
+            try:
+                self.H.engine_cookie({"kind": "cisco"}, {"cookie": v})
+                helper = True
+            except self.H.TunnelError:
+                helper = False
+            self.assertEqual(gui, helper, repr(v[:80]))
+            if gui:
+                self.assertEqual(tunnelcfg.cisco_cookie(v), v)
 
     def test_gui_rejects_what_the_helper_rejects(self):
         tmp = tempfile.mkdtemp(dir=TMP)

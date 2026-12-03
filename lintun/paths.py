@@ -172,7 +172,7 @@ def migrate_legacy_config() -> bool:
     return True
 
 
-# -- other VPN types (FortiGate, F5, FortiGate IPsec) ------------------------------
+# -- other VPN types (FortiGate, F5, Cisco, FortiGate IPsec) -----------------------
 INSTALLED_HELPER = "/usr/libexec/lintun/lintun-helper"
 
 
@@ -231,6 +231,24 @@ def tunnel_helper() -> str | None:
 def sso_program() -> Path:
     """The embedded single sign-on browser (GTK + WebKit, its own process)."""
     return Path(__file__).resolve().parent / "sso" / "lintun-sso"
+
+
+def ext_browser_program() -> Path:
+    """The marker program given to ``openconnect --authenticate --external-browser``
+    (Cisco): it only prints a line, so a password sign-in never opens the user's
+    web browser when the group turns out to use single sign-on."""
+    return Path(__file__).resolve().parent / "sso" / "lintun-ext-browser"
+
+
+CSD_WRAPPERS = ("/usr/libexec/openconnect/csd-post.sh", "/usr/lib/openconnect/csd-post.sh")
+
+
+def find_csd_wrapper() -> str | None:
+    """openconnect's HostScan (CSD) script, which sends a generic posture report."""
+    for cand in CSD_WRAPPERS:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 def sso_data_dir(profile_id: str) -> Path:

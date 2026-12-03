@@ -6,12 +6,16 @@
 # runs it as the user:  /usr/bin/python3 -I lintun-sso '<json>'
 #   {
 #     "url":           "https://vpn.example.com/remote/saml/start?redirect=1",  (required, https)
-#     "kind":          "fortinet" | "f5" | "",   (enables the gateway-specific rules below)
+#     "kind":          "fortinet" | "f5" | "cisco" | "",   (enables the gateway-specific rules below)
 #     "cookie_origin": "https://vpn.example.com/",  (URI whose cookies are checked; default: origin of url)
 #     "cookies":       ["SVPNCOOKIE"],              (ALL must exist and be non-empty -> done)
 #     "url_regex":     "/sslvpn/portal(/|\\.html)", (optional extra condition on the current URI)
 #     "pin_sha256":    "ab12...",   (optional sha256 of the gateway certificate (DER), hex: allows
 #                                    exactly that certificate, only for the gateway host)
+#     "pins":          ["cd34..."], (cisco, optional: more such sha256 values, certificates of ASA
+#                                    cluster members the user trusted for this connection; like
+#                                    openconnect's --servercert list, any of them is accepted
+#                                    for every gateway host, never for other pages)
 #     "profile":       "1a2b3c4d5e6f",  (persistent data under ~/.local/share/lintun/sso/<profile>,
 #                                        so identity-provider "remember me" works; omitted = ephemeral)
 #     "user_agent":    null, "title": "Lintun - Sign in",
@@ -27,16 +31,38 @@
 # jar is accepted as well (older flow).
 # F5: done when MRHSession and F5_ST exist; logout pages are never loaded.
 #
+# Cisco AnyConnect ("kind": "cisco"): "url" is the group-access URL
+# https://host[:port]/[<group path>]; "cookies", "cookie_origin" and "url_regex"
+# are not used. Extra keys: "authgroup" (GROUP label, "" = default / ask) and
+# "user_agent" (null = "Open AnyConnect VPN Agent <openconnect version>", sent on
+# the XML requests only; the browser keeps its own). Lintun speaks the
+# aggregate-auth XML protocol itself, like openconnect 9.12 (STRAP + STRAP-DH
+# P-256 keys, python3-cryptography): POST init, choose the group, open the
+# browser at <sso-v2-login>; done when the browser is at exactly
+# <sso-v2-login-final> and the token cookie was set (embedded mode), or when the
+# browser is sent to http://localhost:29786/api/sso/<blob> (external mode: the
+# blob is decrypted with the STRAP-DH key, never loaded). Then POST auth-reply
+# with the token and read the session token. The XML part runs before any
+# window opens and needs no gi.
+#
 # stdout: exactly one JSON line:
 #   success   {"cookies": {"NAME": "VALUE", ...}, "uri": "<last uri>", "cert": "<base64 DER of the
 #              gateway certificate, if known>"}
-#   TLS error {"error": "tls", "host": "...", "sha256": "<hex>", "flags": N, "cert": "<base64 DER>"}
+#             cisco: {"cookies": {"webvpn": T, "openconnect_strapkey": K}, "host": H, "port": P,
+#                     "cert": "<b64 DER of the final gateway certificate>", "uri": "https://H[:P]/"}
+#   TLS error {"error": "tls", "host": "...", "sha256": "<hex>", "flags": N, "cert": "<base64 DER>",
+#              "role": "gateway" (the VPN gateway or, cisco, a gateway it sent the sign-in to)
+#                      | "page" (any other page, e.g. the identity provider's)}
 #   other     {"error": "...", "message": "...", ...}
+#             cisco (exit 7): "group" (+ "groups": [labels], "message" if the configured group
+#             does not exist) | "not-sso" | "hostscan" | "client-cert" | "denied" (+ "message")
+#             | "network" | "protocol" (+ "message")
 # exit: 0 ok, 1 closed by user / SIGTERM, 2 bad arguments, 3 TLS certificate not trusted,
 #       4 timeout, 5 web process died ({"early": true} if before any page loaded),
 #       6 cannot open a display, 7 the gateway rejected the sign-in, 8 packages missing,
 #       >=128 crash
 import base64
+import copy
 import hashlib
 import http.client
 import json
@@ -46,19 +72,16 @@ import signal
 import ssl
 import sys
 import threading
-from urllib.parse import parse_qs, urlsplit
+import xml.etree.ElementTree as ET
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
-os.umask(0o077)
 (EXIT_OK, EXIT_CLOSED, EXIT_ARGS, EXIT_TLS, EXIT_TIMEOUT, EXIT_CRASH, EXIT_DISPLAY, EXIT_AUTH,
  EXIT_DEPS) = range(9)
+KINDS = ("", "fortinet", "f5", "cisco")
 SAML_ID_RE = re.compile(r"[A-Za-z0-9-]{1,1023}")
 F5_LOGOUT_RE = re.compile(r"^/(vdesk/hangup\.php3|my\.logout\.php3)")
 
-# Keep a private copy of stdout for the result; route fd 1 to stderr so no
-# library chatter can corrupt the result channel.
-_result_fd = os.dup(1)
-os.dup2(2, 1)
-_result = os.fdopen(_result_fd, "w", encoding="utf-8")
+_result = None      # private copy of stdout (set up in main)
 finished = False
 
 
@@ -71,7 +94,7 @@ def finish(code, payload=None):
     if finished:
         return
     finished = True
-    if payload is not None:
+    if payload is not None and _result is not None:
         _result.write(json.dumps(payload, separators=(",", ":")) + "\n")
         _result.flush()
     os._exit(code)   # do not wait for WebKit teardown
@@ -83,379 +106,1105 @@ def die(code, msg=None, payload=None):
     finish(code, payload)
 
 
-try:
-    cfg = json.loads(sys.argv[1])
-    if not isinstance(cfg, dict):
-        raise ValueError("arguments must be a JSON object")
-    url = cfg["url"]
-    if not isinstance(url, str) or urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
-        raise ValueError("url must be https")
-    kind = cfg.get("kind") or ""
-    if kind not in ("", "fortinet", "f5"):
-        raise ValueError("unknown kind")
-    origin = cfg.get("cookie_origin") or "{0.scheme}://{0.netloc}/".format(urlsplit(url))
-    if urlsplit(origin).scheme != "https" or not urlsplit(origin).hostname:
-        raise ValueError("cookie_origin must be https")
-    want = list(cfg.get("cookies") or [])
-    if not want or not all(isinstance(n, str) and n for n in want):
-        raise ValueError("cookies must be a non-empty list of names")
-    url_re = re.compile(cfg["url_regex"]) if cfg.get("url_regex") else None
-    pin = (cfg.get("pin_sha256") or "").lower().replace(":", "") or None
-    if pin is not None and not re.fullmatch(r"[0-9a-f]{64}", pin):
-        raise ValueError("pin_sha256 must be 64 hex digits")
-    profile = cfg.get("profile")
-    if profile is not None and (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)
-                                or profile in (".", "..")):
-        raise ValueError("bad profile name")
-    timeout = int(cfg.get("timeout", 600))
-    sandbox = cfg.get("sandbox", True) is not False
-except Exception as e:  # noqa: BLE001
-    die(EXIT_ARGS, "bad arguments: %s" % e)
-
-try:
-    import gi  # noqa: E402
-    gi.require_version("Gtk", "3.0")
-    gi.require_version("WebKit2", "4.1")
-    gi.require_version("Soup", "3.0")
-    from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
-except (ImportError, ValueError) as e:
-    die(EXIT_DEPS, "missing packages (python3-gi, gir1.2-webkit2-4.1, gir1.2-soup-3.0): %s" % e,
-        {"error": "deps", "message": str(e)})
-
-_ok = Gtk.init_check(None)
-if not (_ok[0] if isinstance(_ok, tuple) else _ok):
-    die(EXIT_DISPLAY, "cannot open display", {"error": "display"})
-
-gateway = urlsplit(origin)
-gateway_host = gateway.hostname
-gateway_port = gateway.port or 443
-gateway_der = [None]   # gateway certificate (DER) seen on a successful load
-committed_any = [False]
-exchanging = [False]
-
-
 def b64(der):
     return base64.b64encode(der).decode() if der else ""
 
 
-# ---- data manager / context -------------------------------------------------
-if profile:
-    base = os.path.join(GLib.get_user_data_dir(), "lintun", "sso", profile)
-    cache = os.path.join(GLib.get_user_cache_dir(), "lintun", "sso", profile)
-    os.makedirs(base, mode=0o700, exist_ok=True)
-    os.makedirs(cache, mode=0o700, exist_ok=True)
-    os.chmod(base, 0o700)
-    os.chmod(cache, 0o700)
-    dm = WebKit2.WebsiteDataManager(base_data_directory=base, base_cache_directory=cache)
-else:
-    dm = WebKit2.WebsiteDataManager.new_ephemeral()
-dm.set_tls_errors_policy(WebKit2.TLSErrorsPolicy.FAIL)
-ctx = WebKit2.WebContext.new_with_website_data_manager(dm)
-ctx.set_sandbox_enabled(sandbox)       # bubblewrap sandbox for web processes
-if not sandbox:
-    log("warning: running without the web process sandbox")
-ctx.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
-ctx.connect("download-started", lambda c, d: d.cancel())
-cm = dm.get_cookie_manager()
-cm.set_accept_policy(WebKit2.CookieAcceptPolicy.ALWAYS)  # IdPs often need 3rd-party cookies
-if profile:
-    cm.set_persistent_storage(os.path.join(base, "cookies.sqlite"),
-                              WebKit2.CookiePersistentStorage.SQLITE)
-
-settings = WebKit2.Settings(
-    enable_developer_extras=False,
-    allow_file_access_from_file_urls=False,
-    allow_universal_access_from_file_urls=False,
-    javascript_can_access_clipboard=False,
-    javascript_can_open_windows_automatically=False,
-    enable_media_stream=False,
-    enable_webrtc=False,
-    enable_dns_prefetching=False,
-)
-if cfg.get("user_agent"):
-    settings.set_user_agent(str(cfg["user_agent"]))
-
-last_uri = [""]   # last URI seen in any view (main or popup)
+def tls_payload(host, der, role="gateway"):
+    return {"error": "tls", "host": (host or "").lower(),
+            "sha256": hashlib.sha256(der).hexdigest() if der else "", "flags": 0, "cert": b64(der),
+            "role": role}
 
 
-def on_uri(v, _pspec):
-    last_uri[0] = v.get_uri() or ""
-    check_cookies()
-
-
-def check_cookies(*_a):
-    if not finished and not exchanging[0]:
-        cm.get_cookies(origin, None, on_cookies, None)
-
-
-def on_cookies(manager, res, _data):
-    try:
-        jar = manager.get_cookies_finish(res)
-    except GLib.Error as e:
-        log("get_cookies: %s" % e.message)
-        return
-    found = {}
-    for c in jar:
-        if c.get_name() in want and c.get_value():
-            found[c.get_name()] = c.get_value()
-    if set(found) != set(want) or exchanging[0]:
-        return
-    uri = last_uri[0]
-    if url_re and not url_re.search(uri):
-        return
-    finish(EXIT_OK, {"cookies": found, "uri": uri, "cert": b64(gateway_der[0])})
-
-
-def on_preclean(manager, res, _data):
-    # Persistent profile: delete leftover completion cookies for the gateway so
-    # only values set during THIS login can match. IdP cookies are kept (SSO).
-    try:
-        old = [c for c in manager.get_cookies_finish(res) if c.get_name() in want]
-    except GLib.Error:
-        old = []
-    pending = [len(old)]
-
-    def deleted(m, r, _d):
-        try:
-            m.delete_cookie_finish(r)
-        except GLib.Error as e:
-            log("delete_cookie: %s" % e.message)
-        pending[0] -= 1
-        if pending[0] == 0:
-            view.load_uri(url)
-
-    if not old:
-        view.load_uri(url)
-    for c in old:
-        manager.delete_cookie(c, None, deleted, None)
-
-
-# ---- FortiGate: exchange the SAML id for the session cookie -------------------
-def saml_redirect_id(uri):
-    """The id of FortiGate's final redirect to http://127.0.0.1|localhost:<port>/?id=<ID>."""
-    if kind != "fortinet":
-        return None
-    try:
-        u = urlsplit(uri)
-        host = (u.hostname or "").lower()
-    except ValueError:
-        return None
-    if u.scheme.lower() != "http" or host not in ("127.0.0.1", "localhost") or u.path not in ("", "/"):
-        return None
-    ids = parse_qs(u.query, keep_blank_values=True).get("id")
-    if not ids or len(ids) != 1 or not SAML_ID_RE.fullmatch(ids[0]):
-        return None
-    return ids[0]
-
-
-def exchange(saml_id):
-    """GET /remote/saml/auth_id?id=<ID> on the gateway (fresh TLS connection, no
-    cookie, certificate pinned or CA-verified) and read SVPNCOOKIE. Runs in a thread."""
-    if pin:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls.check_hostname = False
-        tls.verify_mode = ssl.CERT_NONE
-    else:
-        tls = ssl.create_default_context()
-    conn = http.client.HTTPSConnection(gateway_host, gateway_port, timeout=30, context=tls)
-    try:
-        try:
-            conn.connect()
-        except ssl.SSLCertVerificationError as e:
-            return {"result": "tls", "der": fetch_unverified(), "message": str(e)}
-        der = conn.sock.getpeercert(binary_form=True)
-        if pin and hashlib.sha256(der).hexdigest() != pin:
-            return {"result": "tls", "der": der, "message": "certificate does not match the pin"}
-        conn.request("GET", "/remote/saml/auth_id?id=" + saml_id,
-                     headers={"User-Agent": "Mozilla/5.0 SV1", "Accept": "*/*"})
-        resp = conn.getresponse()
-        body = resp.read(65536).decode("utf-8", "replace")
-        value = ""
-        for header in resp.headers.get_all("Set-Cookie") or []:
-            name, _, rest = header.partition("=")
-            if name.strip() == "SVPNCOOKIE":
-                value = rest.split(";", 1)[0].strip()
-        if resp.status == 200 and value:
-            return {"result": "ok", "cookie": value, "der": der}
-        detail = "HTTP %d" % resp.status
-        m = re.search(r"ret=(\d+)", body)
-        if m:
-            detail += ", ret=" + m.group(1)
-        return {"result": "auth", "message": "no session cookie from the gateway (%s)" % detail}
-    except (OSError, http.client.HTTPException, ssl.SSLError) as e:
-        return {"result": "error", "message": str(e) or e.__class__.__name__}
-    finally:
-        conn.close()
-
-
-def fetch_unverified():
+def fetch_unverified(host, port):
+    """The certificate (DER) a server presents, without verifying it (for the trust question)."""
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.check_hostname = False
     tls.verify_mode = ssl.CERT_NONE
     try:
         import socket
-        with socket.create_connection((gateway_host, gateway_port), timeout=15) as raw:
-            with tls.wrap_socket(raw, server_hostname=gateway_host) as s:
+        with socket.create_connection((host, port), timeout=15) as raw:
+            with tls.wrap_socket(raw, server_hostname=host) as s:
                 return s.getpeercert(binary_form=True)
     except OSError:
         return None
 
 
-def on_exchanged(res, uri):
-    r = res.get("result")
-    if r == "ok":
-        finish(EXIT_OK, {"cookies": {"SVPNCOOKIE": res["cookie"]}, "uri": uri, "cert": b64(res["der"])})
-    elif r == "tls":
-        der = res.get("der")
-        log("TLS error during the id exchange: %s" % res.get("message"))
-        finish(EXIT_TLS, {"error": "tls", "host": gateway_host,
-                          "sha256": hashlib.sha256(der).hexdigest() if der else "",
-                          "flags": 0, "cert": b64(der)})
-    elif r == "auth":
-        die(EXIT_AUTH, res.get("message"), {"error": "auth", "message": res.get("message", "")})
+# ---- arguments ----------------------------------------------------------------
+CISCO_PATH_RE = re.compile(r"/[A-Za-z0-9._~-]{0,64}")
+UA_RE = re.compile(r"[\x20-\x7e]{1,128}")
+
+
+def parse_args(text):
+    """The JSON argument -> a checked dict. Raises ValueError."""
+    cfg = json.loads(text)
+    if not isinstance(cfg, dict):
+        raise ValueError("arguments must be a JSON object")
+    url = cfg.get("url")
+    if not isinstance(url, str) or urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
+        raise ValueError("url must be https")
+    kind = cfg.get("kind") or ""
+    if kind not in KINDS:
+        raise ValueError("unknown kind")
+    out = {"url": url, "kind": kind}
+    if kind == "cisco":
+        u = urlsplit(url)
+        u.port   # noqa: B018  (raises ValueError for a bad port)
+        if (u.query or u.fragment or u.username or u.password or "@" in u.netloc
+                or not CISCO_PATH_RE.fullmatch(u.path or "/") or u.path in ("/.", "/..")):
+            raise ValueError("url must be https://host[:port]/[group path]")
+        group = cfg.get("authgroup") or ""
+        if (not isinstance(group, str) or len(group) > 256 or group.startswith("-")
+                or any(ord(c) < 0x20 or ord(c) == 0x7f for c in group)):
+            raise ValueError("bad authgroup")
+        ua = cfg.get("user_agent")
+        if ua is not None and (not isinstance(ua, str) or not UA_RE.fullmatch(ua) or ua != ua.strip()
+                               or ua.startswith("-")):
+            raise ValueError("bad user_agent")
+        out.update(authgroup=group, user_agent=ua)
     else:
-        die(EXIT_AUTH, "id exchange failed: %s" % res.get("message"),
-            {"error": "exchange", "message": res.get("message", "")})
-    return False
+        origin = cfg.get("cookie_origin") or "{0.scheme}://{0.netloc}/".format(urlsplit(url))
+        if urlsplit(origin).scheme != "https" or not urlsplit(origin).hostname:
+            raise ValueError("cookie_origin must be https")
+        want = list(cfg.get("cookies") or [])
+        if not want or not all(isinstance(n, str) and n for n in want):
+            raise ValueError("cookies must be a non-empty list of names")
+        out.update(cookie_origin=origin, cookies=want,
+                   url_regex=re.compile(cfg["url_regex"]) if cfg.get("url_regex") else None,
+                   user_agent=str(cfg["user_agent"]) if cfg.get("user_agent") else None)
+    pin = (cfg.get("pin_sha256") or "").lower().replace(":", "") or None
+    if pin is not None and not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ValueError("pin_sha256 must be 64 hex digits")
+    pins = cfg.get("pins") or []
+    if kind != "cisco" and pins:
+        raise ValueError("pins are for cisco only")
+    if not isinstance(pins, list) or len(pins) > 8 or \
+            not all(isinstance(p, str) and re.fullmatch(r"[0-9a-f]{64}", p) for p in pins):
+        raise ValueError("pins must be a list of sha256 values (64 hex digits)")
+    out["pins"] = list(dict.fromkeys(([pin] if pin else []) + pins))
+    profile = cfg.get("profile")
+    if profile is not None and (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)
+                                or profile in (".", "..")):
+        raise ValueError("bad profile name")
+    title = cfg.get("title")
+    out.update(pin=pin, profile=profile, timeout=int(cfg.get("timeout", 600)),
+               sandbox=cfg.get("sandbox", True) is not False,
+               title=title if isinstance(title, str) and title else "Lintun - Sign in")
+    return out
 
 
-def start_exchange(saml_id, uri):
-    if exchanging[0]:
-        return
-    exchanging[0] = True
-    win.set_title("%s - finishing…" % (cfg.get("title") or "Lintun - Sign in"))
-    log("got the SAML id; exchanging it for the session cookie")
-
-    def work():
-        res = exchange(saml_id)
-        GLib.idle_add(on_exchanged, res, uri)
-
-    threading.Thread(target=work, daemon=True).start()
-
-
-# ---- policy -----------------------------------------------------------------
-ALLOWED_SCHEMES = {"https", "about", "blob"}   # no http:, file:, data:, custom schemes
+# ---- Cisco AnyConnect: aggregate-auth XML client ------------------------------
+# Everything here is plain Python + python3-cryptography so it can be tested
+# without GTK. Secrets (tokens, the STRAP private key) are never logged.
+MAX_XML = 1 << 20
+MAX_REDIRECTS = 3
+MAX_NEWGROUP = 5
+EXT_PORT = 29786
+EXT_HOSTS = ("localhost", "127.0.0.1", "::1")
+SESSION_TOKEN_RE = re.compile(r"[\x21-\x3a\x3c-\x7e]{1,3000}")   # printable, no ';' no space
+EXT_TOKEN_RE = re.compile(r"[A-Za-z0-9]{1,4000}")
+XML_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,63}")
+SSO_TOKEN_BAD = set(';,"\\<>&')
 
 
-def on_decide_policy(v, decision, dtype):
-    if dtype in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
-                 WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
-        uri = decision.get_navigation_action().get_request().get_uri() or ""
-        # Must come before the scheme check: this is the http:// completion redirect.
-        saml_id = saml_redirect_id(uri)
-        if saml_id:
-            decision.ignore()
-            start_exchange(saml_id, uri)
-            return True
+class CiscoExit(Exception):
+    """Ends lintun-sso with exit code `code` and the JSON `payload`."""
+
+    def __init__(self, code, payload, msg=None):
+        super().__init__(msg or payload.get("message") or payload.get("error"))
+        self.code = code
+        self.payload = payload
+
+
+def _fail(error, message=None, **extra):
+    payload = {"error": error}
+    if message is not None:
+        payload["message"] = message
+    payload.update(extra)
+    return CiscoExit(EXIT_AUTH, payload, "%s%s" % (error, ": " + message if message else ""))
+
+
+def openconnect_version():
+    """openconnect's version string (e.g. v9.12-1ubuntu1.24.04.1), as it puts it in <version>."""
+    import shutil
+    import subprocess
+    prog = "/usr/sbin/openconnect" if os.access("/usr/sbin/openconnect", os.X_OK) else shutil.which("openconnect")
+    if prog:
+        try:
+            out = subprocess.run([prog, "--version"], capture_output=True, text=True, timeout=10,
+                                 stdin=subprocess.DEVNULL)
+            first = (out.stdout or out.stderr or "").splitlines()[:1]
+            m = re.match(r"OpenConnect version (\S+)", first[0]) if first else None
+            if m and UA_RE.fullmatch(m.group(1)):
+                return m.group(1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "v9.12"
+
+
+def sso_token_ok(value):
+    return (isinstance(value, str) and 0 < len(value) <= 4000
+            and all(0x21 <= ord(c) <= 0x7e and c not in SSO_TOKEN_BAD for c in value))
+
+
+def _text(elem):
+    return (elem.text or "").strip() if elem is not None else ""
+
+
+def _error_text(elem):
+    """<error param1=.. param2=..>text with %s</error> -> text (openconnect xmlnode_msg)."""
+    text = elem.text or ""
+    for p in (elem.get("param1"), elem.get("param2")):
+        if "%s" in text:
+            text = text.replace("%s", p or "", 1)
+    return text.strip()
+
+
+def parse_response(data):
+    """An aggregate-auth response body -> dict. Raises CiscoExit("protocol") when it is not one."""
+    if len(data) > MAX_XML:
+        raise _fail("protocol", "The server's answer is too large.")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _fail("protocol", "The server's answer is not valid text.")
+    if not text.lstrip().startswith("<?xml"):
+        raise _fail("protocol", "The server did not answer like a Cisco AnyConnect gateway.")
+    low = text.lower()
+    if "<!doctype" in low or "<!entity" in low:
+        raise _fail("protocol", "The server's answer contains a document type declaration.")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise _fail("protocol", "The server's answer is not valid XML (%s)." % e)
+    if root.tag != "config-auth":
+        raise _fail("protocol", "The server's answer is not an AnyConnect sign-in document.")
+    r = {"type": root.get("type") or "", "opaque": None, "auth": None, "hostscan": False,
+         "client_cert": False, "session_token": None}
+    for child in root:
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if tag == "opaque":
+            r["opaque"] = child
+        elif tag == "auth":
+            r["auth"] = _parse_auth(child)
+        elif tag == "host-scan" or tag.startswith("csd"):
+            r["hostscan"] = True
+        elif tag in ("client-cert-request", "multiple-client-cert-request"):
+            r["client_cert"] = True
+        elif tag == "session-token":
+            r["session_token"] = _text(child)
+    return r
+
+
+def _parse_auth(node):
+    a = {"id": node.get("id") or "", "message": "", "banner": "", "error": "", "form": None}
+    for child in node:
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if tag in ("message", "banner"):
+            a[tag] = _text(child)
+        elif tag == "error":
+            a["error"] = _error_text(child)
+        elif tag.startswith("sso-v2-"):
+            a[tag] = _text(child)
+        elif tag == "form":
+            a["form"] = _parse_form(child)
+    return a
+
+
+def _parse_form(node):
+    f = {"action": node.get("action"), "method": (node.get("method") or "post").lower(),
+         "inputs": [], "groups": None}
+    for child in node:
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if tag == "input":
+            f["inputs"].append({"type": (child.get("type") or "").lower(), "name": child.get("name") or "",
+                                "label": child.get("label") or "", "value": child.get("value") or ""})
+        elif tag == "select" and child.get("name") == "group_list":
+            opts = []
+            for o in child:
+                if o.tag == "option":
+                    label = _text(o)
+                    opts.append({"value": o.get("value") or label, "label": label,
+                                 "selected": (o.get("selected") or "").lower() == "true"})
+            f["groups"] = opts
+    return f
+
+
+def match_group(options, label):
+    """openconnect's match_choice_label: exact (case-insensitive) label, else the only prefix match."""
+    if not label:
+        return None
+    low = label.lower()
+    partial = []
+    for o in options:
+        if o["label"].lower().startswith(low):
+            if len(o["label"]) == len(label):
+                return o
+            partial.append(o)
+    return partial[0] if len(partial) == 1 else None
+
+
+def same_url(a, b):
+    """The exact-final-URL rule, compared component-wise (scheme, host, port, path, query)."""
+    try:
+        x, y = urlsplit(a), urlsplit(b)
+        px = x.port or (443 if x.scheme.lower() == "https" else 80)
+        py = y.port or (443 if y.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    return (x.scheme.lower() == y.scheme.lower() and (x.hostname or "") == (y.hostname or "")
+            and px == py and unquote(x.path or "/") == unquote(y.path or "/") and x.query == y.query)
+
+
+def ext_blob(uri):
+    """The encrypted token of the external-browser redirect
+    http://localhost|127.0.0.1|[::1]:29786/api/sso/<blob>[?return=..], else None."""
+    try:
+        u = urlsplit(uri)
+        port = u.port
+    except ValueError:
+        return None
+    if u.scheme.lower() != "http" or (u.hostname or "").lower() not in EXT_HOSTS or port != EXT_PORT:
+        return None
+    if not u.path.startswith("/api/sso/") or len(u.path) <= len("/api/sso/"):
+        return None
+    return unquote(u.path[len("/api/sso/"):])
+
+
+def decrypt_ext_token(blob, dh_key):
+    """Decrypts the external-browser blob (openconnect hpke.c) with our STRAP-DH key. Raises ValueError."""
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    text = blob.strip()
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", text or "-"):
+        raise ValueError("the sign-in token is not base64")
+    try:
+        data = base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+    except ValueError:
+        raise ValueError("the sign-in token is not base64")
+    if len(data) < 2 or data[:2] != b"\x00\x01":
+        raise ValueError("the sign-in token has an unknown format")
+    tags, pos = {}, 2
+    while pos < len(data):
+        if pos + 4 > len(data):
+            raise ValueError("the sign-in token is truncated")
+        tag = int.from_bytes(data[pos:pos + 2], "big")
+        length = int.from_bytes(data[pos + 2:pos + 4], "big")
+        if tag < 1 or tag > 4 or tag in tags or pos + 4 + length > len(data):
+            raise ValueError("the sign-in token is malformed")
+        tags[tag] = data[pos + 4:pos + 4 + length]
+        pos += 4 + length
+    if not all(t in tags for t in (1, 2, 3, 4)) or len(tags[2]) != 12 or len(tags[4]) != 12:
+        raise ValueError("the sign-in token is incomplete")
+    try:
+        server = serialization.load_der_public_key(tags[1])
+    except (ValueError, TypeError):
+        raise ValueError("the sign-in token has a bad key")
+    if not isinstance(server, ec.EllipticCurvePublicKey) or server.curve.name != "secp256r1":
+        raise ValueError("the sign-in token has a bad key")
+    secret = dh_key.exchange(ec.ECDH(), server)
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"AC_ECIES").derive(secret)
+    try:
+        dec = Cipher(algorithms.AES(key), modes.GCM(tags[4], tags[2], min_tag_length=12)).decryptor()
+        plain = dec.update(tags[3]) + dec.finalize()
+    except InvalidTag:
+        raise ValueError("the sign-in token could not be decrypted")
+    token = plain.decode("ascii", "replace")
+    if not EXT_TOKEN_RE.fullmatch(token):
+        raise ValueError("the sign-in token is not alphanumeric")
+    return token
+
+
+def decide_init(resp, authgroup, posted_group, host, port):
+    """What to do with an init answer: ("regroup", option value) | ("sso", info) |
+    ("success", session token); raises CiscoExit for every error exit."""
+    if resp["hostscan"]:
+        raise _fail("hostscan", "The server requires a HostScan (posture) report.")
+    if resp["client_cert"]:
+        raise _fail("client-cert", "The server requires a client certificate.")
+    auth = resp["auth"]
+    if auth is None:
+        if resp["session_token"] and resp["type"] == "complete":
+            return ("success", resp["session_token"])
+        raise _fail("protocol", "The server's answer has no sign-in form.")
+    if auth["id"] == "success":
+        if resp["session_token"]:
+            return ("success", resp["session_token"])
+        raise _fail("denied", auth["error"] or auth["message"] or "The server sent no session.")
+    form = auth["form"]
+    if form is None or (not form["inputs"] and not form["groups"]):
+        raise _fail("denied", auth["error"] or auth["message"] or "The server refused the sign-in.")
+    if form["method"] != "post":
+        raise _fail("protocol", "The server's sign-in form is not supported.")
+    has_sso = any(i["type"] == "sso" for i in form["inputs"])
+    groups = form["groups"] or []
+    chosen = None
+    if groups:
+        labels = [o["label"] for o in groups]
+        if authgroup:
+            chosen = match_group(groups, authgroup)
+            if chosen is None:
+                raise _fail("group", "The group “%s” does not exist on this server." % authgroup,
+                            groups=labels)
+            if not chosen["selected"] and posted_group != chosen["value"]:
+                return ("regroup", chosen["value"])
+        else:
+            if not has_sso and len(groups) > 1:
+                raise _fail("group", groups=labels)
+            chosen = next((o for o in groups if o["selected"]), groups[0])
+    if not has_sso:
+        if any(i["type"] in ("text", "password") for i in form["inputs"]):
+            raise _fail("not-sso", "This group signs in with a password.")
+        raise _fail("denied", auth["error"] or auth["message"] or "The server sent a sign-in form "
+                    "Lintun cannot fill in.")
+    login = auth.get("sso-v2-login", "")
+    final = auth.get("sso-v2-login-final", "")
+    try:
+        lu, fu = urlsplit(login), urlsplit(final)
+        lport, fport = lu.port or 443, fu.port or 443
+    except ValueError:
+        raise _fail("protocol", "The server sent an invalid single sign-on address.")
+    # The ASA builds these from its configured SAML base URL, which may name the gateway
+    # differently than the profile (an alias, the cluster name, an address): like
+    # openconnect, any https server is accepted, but both must be on the same one.
+    if (lu.scheme != "https" or not lu.hostname or fu.scheme != "https"
+            or (fu.hostname or "") != lu.hostname or fport != lport):
+        raise _fail("protocol", "The server sent a single sign-on address that is not valid.")
+    hidden = [(i["name"], i["value"]) for i in form["inputs"]
+              if i["type"] == "hidden" and XML_NAME_RE.fullmatch(i["name"])]
+    return ("sso", {
+        "login": login, "final": final,
+        "token_cookie": auth.get("sso-v2-token-cookie-name") or "acSamlv2Token",
+        "error_cookie": auth.get("sso-v2-error-cookie-name") or "acSamlv2Error",
+        "mode": "external" if auth.get("sso-v2-browser-mode", "").lower() == "external" else "embedded",
+        "action": form["action"], "hidden": hidden, "opaque": resp["opaque"],
+        "group": chosen["value"] if chosen else None,
+        "message": auth["message"],
+    })
+
+
+def decide_reply(resp, set_cookie_token=None):
+    """The auth-reply answer -> session token; raises CiscoExit for every error exit."""
+    if resp["hostscan"]:
+        raise _fail("hostscan", "The server requires a HostScan (posture) report.")
+    if resp["client_cert"]:
+        raise _fail("client-cert", "The server requires a client certificate.")
+    auth = resp["auth"]
+    token = resp["session_token"] or set_cookie_token
+    ok = resp["type"] == "complete" or (auth is not None and auth["id"] == "success")
+    if ok and token:
+        if not SESSION_TOKEN_RE.fullmatch(token):
+            raise _fail("protocol", "The server sent an invalid session.")
+        return token
+    if auth is not None and auth["form"] and any(i["type"] in ("text", "password")
+                                                 for i in auth["form"]["inputs"]):
+        raise _fail("not-sso", "This group also asks for a password after single sign-on.")
+    msg = (auth["error"] or auth["message"]) if auth is not None else ""
+    raise _fail("denied", msg or "The server sent no session.")
+
+
+class SsoWatch:
+    """openconnect's cstp_sso_detect_done: remember the token cookie whenever it is
+    non-empty; done only at exactly <sso-v2-login-final>; the error cookie ends at once."""
+
+    def __init__(self, sso):
+        self.final = sso["final"]
+        self.token_name = sso["token_cookie"]
+        self.error_name = sso["error_cookie"]
+        self.token = None
+        self.bad = False
+
+    def update(self, uri, cookies):
+        """cookies: {name: value} for the login-final URL. -> None | ("done", token) | ("error", msg)"""
+        err = cookies.get(self.error_name)
+        if err:
+            return ("error", unquote(err)[:300])
+        tok = cookies.get(self.token_name)
+        if tok:
+            if sso_token_ok(tok):
+                self.token = tok
+            else:
+                self.bad = True
+        if same_url(uri, self.final):
+            if self.token:
+                return ("done", self.token)
+            if self.bad:
+                return ("error", "The server sent an invalid sign-in token.")
+        return None
+
+
+class CiscoClient:
+    """Aggregate-auth (XML POST) client for one sign-in, like openconnect's cstp_obtain_cookie."""
+
+    def __init__(self, url, authgroup="", user_agent=None, version=None, pin=None, timeout=30,
+                 pins=()):
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+        except ImportError as e:
+            raise CiscoExit(EXIT_DEPS, {"error": "deps", "message": str(e),
+                                        "package": "python3-cryptography"},
+                            "missing package python3-cryptography: %s" % e)
+        u = urlsplit(url)
+        self.group_access = url
+        self.host = u.hostname
+        self.port = u.port or 443
+        self.path = u.path or "/"
+        self.authgroup = authgroup or ""
+        self.version = version or openconnect_version()
+        self.user_agent = user_agent or "Open AnyConnect VPN Agent " + self.version
+        self.pin = pin
+        self.pins = set(pins) | ({pin} if pin else set())   # accepted for every gateway host
+        self.timeout = timeout
+        self.jar = {}          # cookies of the current host (cleared when the host changes)
+        self.der = None        # certificate of the current host
+        self.strap = ec.generate_private_key(ec.SECP256R1())
+        self.dh = ec.generate_private_key(ec.SECP256R1())
+        spki = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.strap_pub = b64(self.strap.public_key().public_bytes(*spki))
+        self.dh_pub = b64(self.dh.public_key().public_bytes(*spki))
+        self.strapkey = b64(self.strap.private_bytes(serialization.Encoding.DER,
+                                                     serialization.PrivateFormat.TraditionalOpenSSL,
+                                                     serialization.NoEncryption()))
+        self.sso = None
+
+    # -- XML ------------------------------------------------------------------
+    def _root(self, typ):
+        root = ET.Element("config-auth", {"client": "vpn", "type": typ, "aggregate-auth-version": "2"})
+        ET.SubElement(root, "version", {"who": "vpn"}).text = self.version
+        ET.SubElement(root, "device-id").text = "linux-64"
+        caps = ET.SubElement(root, "capabilities")
+        ET.SubElement(caps, "auth-method").text = "single-sign-on-v2"
+        ET.SubElement(caps, "auth-method").text = "single-sign-on-external-browser"
+        return root
+
+    @staticmethod
+    def _bytes(root):
+        return (b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                + ET.tostring(root, encoding="unicode", short_empty_elements=False).encode("utf-8"))
+
+    def init_body(self, group_value=None):
+        root = self._root("init")
+        ET.SubElement(root, "group-access").text = self.group_access
+        if group_value is not None:
+            ET.SubElement(root, "group-select").text = group_value
+        return self._bytes(root)
+
+    def reply_body(self, sso, token):
+        root = self._root("auth-reply")
+        if sso.get("opaque") is not None:
+            op = copy.deepcopy(sso["opaque"])
+            op.tail = None
+            root.append(op)
+        auth = ET.SubElement(root, "auth")
+        ET.SubElement(auth, "sso-token").text = token
+        for name, value in sso.get("hidden") or ():
+            ET.SubElement(auth, name).text = value
+        if sso.get("group") is not None:
+            ET.SubElement(root, "group-select").text = sso["group"]
+        return self._bytes(root)
+
+    # -- HTTP -----------------------------------------------------------------
+    def _connect(self):
+        """A verified TLS connection to the current host: the pinned certificate
+        (sha256 of its DER), else the system CAs + host name."""
+        host, port = self.host, self.port
+        try:
+            if self.pins:
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                tls.check_hostname = False
+                tls.verify_mode = ssl.CERT_NONE
+                conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=tls)
+                conn.connect()
+                der = conn.sock.getpeercert(binary_form=True)
+                if der and hashlib.sha256(der).hexdigest() in self.pins:
+                    return conn, der
+                conn.close()
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout,
+                                               context=ssl.create_default_context())
+            try:
+                conn.connect()
+            except ssl.SSLCertVerificationError as e:
+                conn.close()
+                der = fetch_unverified(host, port)
+                raise CiscoExit(EXIT_TLS, tls_payload(host, der),
+                                "TLS error for %s: %s" % (host, e.verify_message or e))
+            return conn, conn.sock.getpeercert(binary_form=True)
+        except CiscoExit:
+            raise
+        except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
+            # (ValueError: e.g. UnicodeError for a server name that is not valid IDNA)
+            raise _fail("network", "Cannot reach %s: %s" % (host, str(e) or e.__class__.__name__))
+
+    def _headers(self):
+        h = {"User-Agent": self.user_agent, "Accept": "*/*", "Accept-Encoding": "identity",
+             "X-Transcend-Version": "1", "X-Aggregate-Auth": "1",
+             "X-AnyConnect-STRAP-Pubkey": self.strap_pub,
+             "X-AnyConnect-STRAP-DH-Pubkey": self.dh_pub,
+             "Content-Type": "application/xml; charset=utf-8"}
+        if self.jar:
+            h["Cookie"] = "; ".join("%s=%s" % kv for kv in self.jar.items())
+        return h
+
+    def _store_cookies(self, resp):
+        for header in resp.headers.get_all("Set-Cookie") or []:
+            name, _, rest = header.partition("=")
+            name, value = name.strip(), rest.split(";", 1)[0].strip()
+            if not name or any(c in name for c in " \t;,"):
+                continue
+            if value:
+                self.jar[name] = value
+            else:
+                self.jar.pop(name, None)
+
+    def _post_once(self, path, body):
+        conn, der = self._connect()
+        try:
+            conn.request("POST", path, body=body, headers=self._headers())
+            resp = conn.getresponse()
+            data = resp.read(MAX_XML + 1)
+            self._store_cookies(resp)
+            return resp.status, resp.getheader("Location"), data, der
+        except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
+            raise _fail("network", "Connection to %s failed: %s" % (self.host, str(e) or e.__class__.__name__))
+        finally:
+            conn.close()
+
+    def post(self, body, path=None, redirects=True):
+        """POST body to path on the current host; a 3xx to another https host switches to it
+        (openconnect: re-POST the same body there, cookies cleared, at most 3 hops)."""
+        path = path or self.path
+        for _hop in range(MAX_REDIRECTS + 1):
+            status, location, data, der = self._post_once(path, body)
+            self.der = der
+            if status in (301, 302, 303, 307, 308):
+                if not redirects or not location:
+                    raise _fail("protocol", "The server redirected the sign-in (HTTP %d)." % status)
+                target = urljoin("https://%s/" % self._netloc(), location)
+                try:
+                    t = urlsplit(target)
+                    tport = t.port or 443
+                except ValueError:
+                    raise _fail("protocol", "The server redirected to an invalid address.")
+                if t.scheme != "https" or not t.hostname:
+                    raise _fail("protocol", "The server redirected to a non-HTTPS address.")
+                try:
+                    t.hostname.encode("idna")
+                except UnicodeError:
+                    raise _fail("protocol", "The server redirected to an invalid address.")
+                if t.hostname == self.host.lower() and tport == self.port:
+                    raise _fail("protocol", "The server redirected the sign-in to %s on the same server."
+                                % (t.path or "/")[:200])
+                log("the gateway redirected to %s" % t.hostname)
+                self.host, self.port, self.path = t.hostname, tport, t.path or "/"
+                path = self.path
+                self.jar = {}
+                continue
+            if status != 200:
+                raise _fail("protocol", "The server answered HTTP %d." % status)
+            return data
+        raise _fail("protocol", "Too many redirects.")
+
+    def _netloc(self):
+        host = "[%s]" % self.host if ":" in self.host else self.host
+        return host if self.port == 443 else "%s:%d" % (host, self.port)
+
+    # -- flow -----------------------------------------------------------------
+    def start(self):
+        """init (+ group selection). Returns the SSO info dict (also kept in self.sso),
+        or the success result dict when the server needs no browser."""
+        group = None
+        for _attempt in range(MAX_NEWGROUP + 1):
+            resp = parse_response(self.post(self.init_body(group)))
+            what, value = decide_init(resp, self.authgroup, group, self.host, self.port)
+            if what == "regroup":
+                group = value
+                log("selecting the group")
+                continue
+            if what == "success":
+                if not SESSION_TOKEN_RE.fullmatch(value):
+                    raise _fail("protocol", "The server sent an invalid session.")
+                return self.result(value)
+            self.sso = value
+            return value
+        raise _fail("protocol", "The server did not accept the group selection.")
+
+    def action_path(self, action):
+        # No action: the current path (what the real openconnect 9.12 does, e.g. /<group path>).
+        if not action:
+            return self.path
+        try:
+            a = urlsplit(urljoin("https://%s/" % self._netloc(), action))
+            aport = a.port or 443
+        except ValueError:
+            raise _fail("protocol", "The server's sign-in form has an invalid address.")
+        if a.scheme != "https" or a.hostname != self.host.lower() or aport != self.port:
+            raise _fail("protocol", "The server's sign-in form points outside the gateway.")
+        return (a.path or "/") + ("?" + a.query if a.query else "")
+
+    def finish(self, token):
+        """auth-reply with the SSO token -> the success result dict (raises CiscoExit)."""
+        sso = self.sso
+        body = self.reply_body(sso, token)
+        self.jar.pop("webvpn", None)
+        data = self.post(body, self.action_path(sso.get("action")), redirects=False)
+        session = decide_reply(parse_response(data), self.jar.get("webvpn"))
+        return self.result(session)
+
+    def result(self, session):
+        return {"cookies": {"webvpn": session, "openconnect_strapkey": self.strapkey},
+                "host": self.host, "port": self.port, "cert": b64(self.der),
+                "uri": "https://%s/" % self._netloc()}
+
+    def ext_token(self, blob):
+        return decrypt_ext_token(blob, self.dh)
+
+
+# ---- GTK / WebKit -------------------------------------------------------------
+def run_browser(cfg, client=None, sso=None):
+    """The sign-in window (all kinds). Never returns."""
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("WebKit2", "4.1")
+        gi.require_version("Soup", "3.0")
+        from gi.repository import GLib, Gtk, WebKit2
+    except (ImportError, ValueError) as e:
+        die(EXIT_DEPS, "missing packages (python3-gi, gir1.2-webkit2-4.1, gir1.2-soup-3.0): %s" % e,
+            {"error": "deps", "message": str(e)})
+
+    _ok = Gtk.init_check(None)
+    if not (_ok[0] if isinstance(_ok, tuple) else _ok):
+        die(EXIT_DISPLAY, "cannot open display", {"error": "display"})
+
+    kind = cfg["kind"]
+    pin = cfg["pin"]
+    pins = cfg["pins"]                          # pin + (cisco) cluster members
+    profile = cfg["profile"]
+    sandbox = cfg["sandbox"]
+    timeout = cfg["timeout"]
+    title = cfg["title"]
+    if kind == "cisco":
+        url = sso["login"]
+        origin = sso["final"]                   # the token cookie is read for this URI
+        want = [sso["token_cookie"], sso["error_cookie"]]
+        url_re = None
+        watch = SsoWatch(sso)
+        login = urlsplit(sso["login"])           # the ASA's SAML base URL: a gateway too
+        gateway_host = (login.hostname or "").lower()
+        gateway_port = login.port or 443
+        user_agent = None                       # the browser keeps WebKit's own
+    else:
+        url = cfg["url"]
+        origin = cfg["cookie_origin"]
+        want = cfg["cookies"]
+        url_re = cfg["url_regex"]
+        watch = None
+        gateway = urlsplit(origin)
+        gateway_host = gateway.hostname
+        gateway_port = gateway.port or 443
+        user_agent = cfg["user_agent"]
+    gateway_der = [client.der if client else None]   # gateway certificate (DER)
+    committed_any = [False]
+    exchanging = [False]
+
+    # ---- data manager / context ---------------------------------------------
+    if profile:
+        base = os.path.join(GLib.get_user_data_dir(), "lintun", "sso", profile)
+        cache = os.path.join(GLib.get_user_cache_dir(), "lintun", "sso", profile)
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        os.makedirs(cache, mode=0o700, exist_ok=True)
+        os.chmod(base, 0o700)
+        os.chmod(cache, 0o700)
+        dm = WebKit2.WebsiteDataManager(base_data_directory=base, base_cache_directory=cache)
+    else:
+        dm = WebKit2.WebsiteDataManager.new_ephemeral()
+    dm.set_tls_errors_policy(WebKit2.TLSErrorsPolicy.FAIL)
+    ctx = WebKit2.WebContext.new_with_website_data_manager(dm)
+    ctx.set_sandbox_enabled(sandbox)       # bubblewrap sandbox for web processes
+    if not sandbox:
+        log("warning: running without the web process sandbox")
+    ctx.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
+    ctx.connect("download-started", lambda c, d: d.cancel())
+    cm = dm.get_cookie_manager()
+    cm.set_accept_policy(WebKit2.CookieAcceptPolicy.ALWAYS)  # IdPs often need 3rd-party cookies
+    if profile:
+        cm.set_persistent_storage(os.path.join(base, "cookies.sqlite"),
+                                  WebKit2.CookiePersistentStorage.SQLITE)
+
+    settings = WebKit2.Settings(
+        enable_developer_extras=False,
+        allow_file_access_from_file_urls=False,
+        allow_universal_access_from_file_urls=False,
+        javascript_can_access_clipboard=False,
+        javascript_can_open_windows_automatically=False,
+        enable_media_stream=False,
+        enable_webrtc=False,
+        enable_dns_prefetching=False,
+    )
+    if user_agent:
+        settings.set_user_agent(user_agent)
+
+    last_uri = [""]   # last URI seen in any view (main or popup)
+
+    def on_uri(v, _pspec):
+        last_uri[0] = v.get_uri() or ""
+        check_cookies()
+
+    def check_cookies(*_a):
+        if not finished and not exchanging[0]:
+            cm.get_cookies(origin, None, on_cookies, None)
+
+    def on_cookies(manager, res, _data):
+        try:
+            jar = manager.get_cookies_finish(res)
+        except GLib.Error as e:
+            log("get_cookies: %s" % e.message)
+            return
+        if exchanging[0]:
+            return
+        if watch is not None:
+            seen = {}
+            for c in jar:
+                if c.get_name() in want and (c.get_value() or c.get_name() not in seen):
+                    seen[c.get_name()] = c.get_value() or ""
+            r = watch.update(last_uri[0], seen)
+            if r and r[0] == "error":
+                die(EXIT_AUTH, "the gateway reported a sign-in error", {"error": "denied", "message": r[1]})
+            elif r and r[0] == "done":
+                start_reply(r[1])
+            return
+        found = {}
+        for c in jar:
+            if c.get_name() in want and c.get_value():
+                found[c.get_name()] = c.get_value()
+        if set(found) != set(want):
+            return
+        uri = last_uri[0]
+        if url_re and not url_re.search(uri):
+            return
+        finish(EXIT_OK, {"cookies": found, "uri": uri, "cert": b64(gateway_der[0])})
+
+    def on_preclean(manager, res, _data):
+        # Persistent profile: delete leftover completion cookies for the gateway so
+        # only values set during THIS login can match. IdP cookies are kept (SSO).
+        try:
+            old = [c for c in manager.get_cookies_finish(res) if c.get_name() in want]
+        except GLib.Error:
+            old = []
+        pending = [len(old)]
+
+        def deleted(m, r, _d):
+            try:
+                m.delete_cookie_finish(r)
+            except GLib.Error as e:
+                log("delete_cookie: %s" % e.message)
+            pending[0] -= 1
+            if pending[0] == 0:
+                view.load_uri(url)
+
+        if not old:
+            view.load_uri(url)
+        for c in old:
+            manager.delete_cookie(c, None, deleted, None)
+
+    # ---- FortiGate: exchange the SAML id for the session cookie ---------------
+    def saml_redirect_id(uri):
+        """The id of FortiGate's final redirect to http://127.0.0.1|localhost:<port>/?id=<ID>."""
+        if kind != "fortinet":
+            return None
         try:
             u = urlsplit(uri)
-            scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+            host = (u.hostname or "").lower()
         except ValueError:
-            decision.ignore()
+            return None
+        if u.scheme.lower() != "http" or host not in ("127.0.0.1", "localhost") or u.path not in ("", "/"):
+            return None
+        ids = parse_qs(u.query, keep_blank_values=True).get("id")
+        if not ids or len(ids) != 1 or not SAML_ID_RE.fullmatch(ids[0]):
+            return None
+        return ids[0]
+
+    def exchange(saml_id):
+        """GET /remote/saml/auth_id?id=<ID> on the gateway (fresh TLS connection, no
+        cookie, certificate pinned or CA-verified) and read SVPNCOOKIE. Runs in a thread."""
+        if pin:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            tls.check_hostname = False
+            tls.verify_mode = ssl.CERT_NONE
+        else:
+            tls = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(gateway_host, gateway_port, timeout=30, context=tls)
+        try:
+            try:
+                conn.connect()
+            except ssl.SSLCertVerificationError as e:
+                return {"result": "tls", "der": fetch_unverified(gateway_host, gateway_port), "message": str(e)}
+            der = conn.sock.getpeercert(binary_form=True)
+            if pin and hashlib.sha256(der).hexdigest() != pin:
+                return {"result": "tls", "der": der, "message": "certificate does not match the pin"}
+            conn.request("GET", "/remote/saml/auth_id?id=" + saml_id,
+                         headers={"User-Agent": "Mozilla/5.0 SV1", "Accept": "*/*"})
+            resp = conn.getresponse()
+            body = resp.read(65536).decode("utf-8", "replace")
+            value = ""
+            for header in resp.headers.get_all("Set-Cookie") or []:
+                name, _, rest = header.partition("=")
+                if name.strip() == "SVPNCOOKIE":
+                    value = rest.split(";", 1)[0].strip()
+            if resp.status == 200 and value:
+                return {"result": "ok", "cookie": value, "der": der}
+            detail = "HTTP %d" % resp.status
+            m = re.search(r"ret=(\d+)", body)
+            if m:
+                detail += ", ret=" + m.group(1)
+            return {"result": "auth", "message": "no session cookie from the gateway (%s)" % detail}
+        except (OSError, http.client.HTTPException, ssl.SSLError) as e:
+            return {"result": "error", "message": str(e) or e.__class__.__name__}
+        finally:
+            conn.close()
+
+    def on_exchanged(res, uri):
+        r = res.get("result")
+        if r == "ok":
+            finish(EXIT_OK, {"cookies": {"SVPNCOOKIE": res["cookie"]}, "uri": uri, "cert": b64(res["der"])})
+        elif r == "tls":
+            log("TLS error during the id exchange: %s" % res.get("message"))
+            finish(EXIT_TLS, tls_payload(gateway_host, res.get("der")))
+        elif r == "auth":
+            die(EXIT_AUTH, res.get("message"), {"error": "auth", "message": res.get("message", "")})
+        else:
+            die(EXIT_AUTH, "id exchange failed: %s" % res.get("message"),
+                {"error": "exchange", "message": res.get("message", "")})
+        return False
+
+    def start_exchange(saml_id, uri):
+        if exchanging[0]:
+            return
+        exchanging[0] = True
+        win.set_title("%s - finishing…" % title)
+        log("got the SAML id; exchanging it for the session cookie")
+
+        def work():
+            res = exchange(saml_id)
+            GLib.idle_add(on_exchanged, res, uri)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- Cisco: auth-reply with the SSO token ---------------------------------
+    def on_replied(res):
+        if isinstance(res, CiscoExit):
+            die(res.code, str(res), res.payload)
+        else:
+            log("signed in")
+            finish(EXIT_OK, res)
+        return False
+
+    def start_reply(token):
+        if exchanging[0]:
+            return
+        exchanging[0] = True
+        win.set_title("%s - finishing…" % title)
+        log("got the single sign-on token; finishing the sign-in with the gateway")
+
+        def work():
+            try:
+                res = client.finish(token)
+            except CiscoExit as e:
+                res = e
+            except Exception as e:  # noqa: BLE001
+                res = _fail("protocol", "The sign-in could not be finished: %s" % e.__class__.__name__)
+            GLib.idle_add(on_replied, res)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def external_done(v, blob):
+        try:
+            token = client.ext_token(blob)
+        except ValueError as e:
+            die(EXIT_AUTH, "external browser token: %s" % e, {"error": "protocol", "message": str(e)})
+            return
+        v.load_html("<!DOCTYPE html><html><body style='font-family:sans-serif'><p>Signed in. "
+                    "Finishing the connection…</p></body></html>", "about:blank")
+        start_reply(token)
+
+    # ---- policy ---------------------------------------------------------------
+    allowed_schemes = {"https", "about", "blob"}   # no http:, file:, data:, custom schemes
+
+    def on_decide_policy(v, decision, dtype):
+        if dtype in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
+                     WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
+            uri = decision.get_navigation_action().get_request().get_uri() or ""
+            # Must come before the scheme check: these are http:// completion redirects.
+            saml_id = saml_redirect_id(uri)
+            if saml_id:
+                decision.ignore()
+                start_exchange(saml_id, uri)
+                return True
+            blob = ext_blob(uri) if kind == "cisco" else None
+            if blob is not None:
+                decision.ignore()
+                if not exchanging[0]:
+                    external_done(v, blob)
+                return True
+            try:
+                u = urlsplit(uri)
+                scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+            except ValueError:
+                decision.ignore()
+                return True
+            if scheme not in allowed_schemes:
+                log("blocked navigation to %s" % uri[:200])
+                decision.ignore()
+                return True
+            if kind == "f5" and host == (gateway_host or "").lower() and F5_LOGOUT_RE.match(u.path):
+                log("blocked logout page %s" % u.path)       # would end the session we are capturing
+                decision.ignore()
+                return True
+            if dtype == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+                return False      # let "create" handle it
+        elif dtype == WebKit2.PolicyDecisionType.RESPONSE:
+            if not decision.is_mime_type_supported():
+                decision.ignore()  # no downloads
+                return True
+        return False
+
+    def on_create(v, action):
+        # target=_blank / window.open: open as a related view in a child window so
+        # window.opener works; it shares the same context/cookies.
+        child = WebKit2.WebView(related_view=v, settings=settings)
+        connect_view(child)
+        w = Gtk.Window(title=win.get_title(), transient_for=win)
+        w.set_default_size(700, 600)
+        w.add(child)
+        child.connect("ready-to-show", lambda c: w.show_all())
+        child.connect("close", lambda c: w.destroy())
+        return child
+
+    def cert_der(cert):
+        return bytes(cert.props.certificate)          # GLib.ByteArray -> bytes in PyGObject
+
+    def on_tls(v, failing_uri, cert, errors):
+        host = urlsplit(failing_uri).hostname
+        der = cert_der(cert)
+        fp = hashlib.sha256(der).hexdigest()
+        log("TLS error %s for %s sha256=%s" % (int(errors), host, fp))
+        if host == gateway_host and fp in pins:
+            if kind != "cisco":
+                gateway_der[0] = der
+            ctx.allow_tls_certificate_for_host(cert, host)
+            v.load_uri(failing_uri)
             return True
-        if scheme not in ALLOWED_SCHEMES:
-            log("blocked navigation to %s" % uri[:200])
-            decision.ignore()
-            return True
-        if kind == "f5" and host == (gateway_host or "").lower() and F5_LOGOUT_RE.match(u.path):
-            log("blocked logout page %s" % u.path)       # would end the session we are capturing
-            decision.ignore()
-            return True
-        if dtype == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
-            return False      # let "create" handle it
-    elif dtype == WebKit2.PolicyDecisionType.RESPONSE:
-        if not decision.is_mime_type_supported():
-            decision.ignore()  # no downloads
-            return True
-    return False
-
-
-def on_create(v, action):
-    # target=_blank / window.open: open as a related view in a child window so
-    # window.opener works; it shares the same context/cookies.
-    child = WebKit2.WebView(related_view=v, settings=settings)
-    connect_view(child)
-    w = Gtk.Window(title=win.get_title(), transient_for=win)
-    w.set_default_size(700, 600)
-    w.add(child)
-    child.connect("ready-to-show", lambda c: w.show_all())
-    child.connect("close", lambda c: w.destroy())
-    return child
-
-
-def cert_der(cert):
-    return bytes(cert.props.certificate)          # GLib.ByteArray -> bytes in PyGObject
-
-
-def on_tls(v, failing_uri, cert, errors):
-    host = urlsplit(failing_uri).hostname
-    der = cert_der(cert)
-    fp = hashlib.sha256(der).hexdigest()
-    log("TLS error %s for %s sha256=%s" % (int(errors), host, fp))
-    if pin and host == gateway_host and fp == pin:
-        gateway_der[0] = der
-        ctx.allow_tls_certificate_for_host(cert, host)
-        v.load_uri(failing_uri)
+        # Report the certificate so the GUI can ask the user whether to trust it.
+        payload = tls_payload(host, der, "gateway" if host == gateway_host else "page")
+        payload["flags"] = int(errors)
+        finish(EXIT_TLS, payload)
         return True
-    # Report the certificate so the GUI can ask the user whether to trust it.
-    finish(EXIT_TLS, {"error": "tls", "host": host, "sha256": fp, "flags": int(errors), "cert": b64(der)})
-    return True
+
+    def on_load_changed(v, event):
+        if event == WebKit2.LoadEvent.COMMITTED:
+            committed_any[0] = True
+            if kind != "cisco" and urlsplit(v.get_uri() or "").hostname == gateway_host:
+                info = v.get_tls_info()
+                cert = info[1] if isinstance(info, tuple) and len(info) > 1 else None
+                if cert is not None:
+                    gateway_der[0] = cert_der(cert)
+        if event in (WebKit2.LoadEvent.REDIRECTED, WebKit2.LoadEvent.COMMITTED,
+                     WebKit2.LoadEvent.FINISHED):
+            check_cookies()
+        if event == WebKit2.LoadEvent.FINISHED and not exchanging[0]:
+            win.set_title("%s - %s" % (title, urlsplit(v.get_uri() or "").hostname or ""))
+
+    def on_terminated(w, reason):
+        log("web process terminated: %s" % reason.value_nick)
+        finish(EXIT_CRASH, {"error": "webprocess", "early": not committed_any[0],
+                            "reason": reason.value_nick})
+
+    def on_load_failed(w, event, uri, err):
+        # Never log query strings or the external-browser token path (/api/sso/<blob>).
+        u = urlsplit(uri or "")
+        path = "/api/sso/…" if u.path.startswith("/api/sso/") else u.path[:120]
+        log("load failed %s://%s%s: %s" % (u.scheme, u.netloc[:100], path, err.message))
+        return False   # let WebKit show its error page
+
+    def connect_view(v):
+        v.connect("decide-policy", on_decide_policy)
+        v.connect("create", on_create)
+        v.connect("load-changed", on_load_changed)
+        v.connect("load-failed-with-tls-errors", on_tls)
+        v.connect("notify::uri", on_uri)
+        v.connect("permission-request", lambda w, r: (r.deny(), True)[1])
+        v.connect("run-file-chooser", lambda w, r: (r.cancel(), True)[1])
+        v.connect("web-process-terminated", on_terminated)
+        v.connect("load-failed", on_load_failed)
+
+    # ---- UI -------------------------------------------------------------------
+    win = Gtk.Window(title=title)
+    win.set_default_size(900, 750)
+    win.connect("delete-event", lambda *a: finish(EXIT_CLOSED))
+    view = WebKit2.WebView(web_context=ctx, settings=settings)
+    connect_view(view)
+    cm.connect("changed", check_cookies)
+    win.add(view)
+    win.show_all()
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: finish(EXIT_CLOSED))
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: finish(EXIT_CLOSED))
+    if timeout > 0:
+        GLib.timeout_add_seconds(timeout, lambda: finish(EXIT_TIMEOUT, {"error": "timeout"}))
+
+    cm.get_cookies(origin, None, on_preclean, None)   # clean old gateway cookies, then load url
+    Gtk.main()
+    finish(EXIT_CLOSED)
 
 
-def on_load_changed(v, event):
-    if event == WebKit2.LoadEvent.COMMITTED:
-        committed_any[0] = True
-        if urlsplit(v.get_uri() or "").hostname == gateway_host:
-            info = v.get_tls_info()
-            cert = info[1] if isinstance(info, tuple) and len(info) > 1 else None
-            if cert is not None:
-                gateway_der[0] = cert_der(cert)
-    if event in (WebKit2.LoadEvent.REDIRECTED, WebKit2.LoadEvent.COMMITTED,
-                 WebKit2.LoadEvent.FINISHED):
-        check_cookies()
-    if event == WebKit2.LoadEvent.FINISHED and not exchanging[0]:
-        win.set_title("%s - %s" % (cfg.get("title") or "Lintun - Sign in",
-                                   urlsplit(v.get_uri() or "").hostname or ""))
+def run_cisco(cfg):
+    """The XML part of a Cisco sign-in (no window yet). -> (client, sso info)."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_a: finish(EXIT_CLOSED))
+    try:
+        client = CiscoClient(cfg["url"], cfg["authgroup"], cfg["user_agent"], pin=cfg["pin"],
+                             pins=cfg["pins"])
+        sso = client.start()
+    except CiscoExit as e:
+        die(e.code, str(e), e.payload)
+    except Exception as e:  # noqa: BLE001 - never exit 1 ("closed by the user") on a bug
+        import traceback
+        log("unexpected error: %s" % "".join(traceback.format_exception(e)).strip())
+        die(EXIT_AUTH, None, {"error": "protocol", "message": "Unexpected error during the sign-in "
+                                                              "(%s)." % e.__class__.__name__})
+    if "cookies" in sso:                  # signed in without a browser
+        log("signed in")
+        finish(EXIT_OK, sso)
+    log("single sign-on in %s browser mode" % sso["mode"])
+    return client, sso
 
 
-def on_terminated(w, reason):
-    log("web process terminated: %s" % reason.value_nick)
-    finish(EXIT_CRASH, {"error": "webprocess", "early": not committed_any[0],
-                        "reason": reason.value_nick})
+def main():
+    global _result
+    os.umask(0o077)
+    # Keep a private copy of stdout for the result; route fd 1 to stderr so no
+    # library chatter can corrupt the result channel.
+    _result_fd = os.dup(1)
+    os.dup2(2, 1)
+    _result = os.fdopen(_result_fd, "w", encoding="utf-8")
+    try:
+        cfg = parse_args(sys.argv[1] if len(sys.argv) > 1 else "")
+    except Exception as e:  # noqa: BLE001
+        die(EXIT_ARGS, "bad arguments: %s" % e)
+    client = sso = None
+    try:
+        if cfg["kind"] == "cisco":
+            client, sso = run_cisco(cfg)
+        run_browser(cfg, client, sso)
+    except Exception as e:  # noqa: BLE001 - a crash, never exit 1 ("closed by the user")
+        import traceback
+        die(EXIT_CRASH, "crashed: %s" % "".join(traceback.format_exception(e)).strip(),
+            {"error": "crash", "message": e.__class__.__name__})
 
 
-def on_load_failed(w, event, uri, err):
-    log("load failed %s: %s" % (uri[:200], err.message))
-    return False   # let WebKit show its error page
-
-
-def connect_view(v):
-    v.connect("decide-policy", on_decide_policy)
-    v.connect("create", on_create)
-    v.connect("load-changed", on_load_changed)
-    v.connect("load-failed-with-tls-errors", on_tls)
-    v.connect("notify::uri", on_uri)
-    v.connect("permission-request", lambda w, r: (r.deny(), True)[1])
-    v.connect("run-file-chooser", lambda w, r: (r.cancel(), True)[1])
-    v.connect("web-process-terminated", on_terminated)
-    v.connect("load-failed", on_load_failed)
-
-
-# ---- UI ---------------------------------------------------------------------
-win = Gtk.Window(title=cfg.get("title") or "Lintun - Sign in")
-win.set_default_size(900, 750)
-win.connect("delete-event", lambda *a: finish(EXIT_CLOSED))
-view = WebKit2.WebView(web_context=ctx, settings=settings)
-connect_view(view)
-cm.connect("changed", check_cookies)
-win.add(view)
-win.show_all()
-
-GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: finish(EXIT_CLOSED))
-GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: finish(EXIT_CLOSED))
-if timeout > 0:
-    GLib.timeout_add_seconds(timeout, lambda: finish(EXIT_TIMEOUT, {"error": "timeout"}))
-
-cm.get_cookies(origin, None, on_preclean, None)   # clean old gateway cookies, then load url
-Gtk.main()
-finish(EXIT_CLOSED)
+if __name__ == "__main__":
+    main()

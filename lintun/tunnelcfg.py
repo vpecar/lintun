@@ -1,4 +1,5 @@
-"""Settings of a non-OpenVPN profile (FortiGate SSL VPN, F5 BIG-IP, FortiGate IPsec).
+"""Settings of a non-OpenVPN profile (FortiGate SSL VPN, F5 BIG-IP, Cisco AnyConnect,
+FortiGate IPsec).
 
 They live in ``~/.config/lintun/profiles/<id>/tunnel.json`` (0600). The root
 helper reads the same file (as the user) and validates it with the same rules,
@@ -20,11 +21,14 @@ VERSION = 1
 MAX_FILE = 64 * 1024
 MAX_NETWORKS = 64
 
-KINDS = {"fortinet": "FortiGate SSL VPN", "f5": "F5 BIG-IP", "fortinet-ipsec": "FortiGate IPsec"}
+KINDS = {"fortinet": "FortiGate SSL VPN", "f5": "F5 BIG-IP", "cisco": "Cisco AnyConnect",
+         "fortinet-ipsec": "FortiGate IPsec"}
 KIND_LABELS = {"openvpn": "OpenVPN", **KINDS}
 # The programs that can run each kind; the first one is the default.
 ENGINES = {"fortinet": ("openconnect", "openfortivpn"), "f5": ("openconnect",),
-           "fortinet-ipsec": ("charon-cmd",)}
+           "cisco": ("openconnect",), "fortinet-ipsec": ("charon-cmd",)}
+# openconnect --protocol for each kind it runs (explicit: no kind falls through to another).
+OC_PROTOCOLS = {"fortinet": "fortinet", "f5": "f5", "cisco": "anyconnect"}
 ENGINE_LABELS = {"openconnect": "openconnect", "openfortivpn": "openfortivpn",
                  "charon-cmd": "strongSwan (charon-cmd)"}
 AUTH_METHODS = {"password": "Password", "saml": "Single sign-on (SAML)", "cert": "Certificate"}
@@ -40,6 +44,14 @@ PSK_FILE = "ipsec.psk"
 
 HOST_RE = re.compile(r"^(?!-)[A-Za-z0-9.-]{1,253}\Z")
 REALM_RE = re.compile(r"^[A-Za-z0-9._~-]{0,64}\Z")
+USERGROUP_RE = REALM_RE                                 # Cisco group URL path, without "/"
+USERAGENT_RE = re.compile(r"^[\x20-\x7e]{1,128}\Z")
+# The Cisco session as the root helper takes it on stdin (its CISCO_COOKIE_RE, same text):
+# "[openconnect_strapkey=<base64 private key>; ]webvpn=<token>". Both parts are secrets.
+COOKIE_CHARS = r"[\x21-\x3a\x3c-\x7e]"                 # printable ASCII without ";" and space
+CISCO_COOKIE_RE = re.compile(
+    rf"^(?:openconnect_strapkey=[A-Za-z0-9+/]{{20,600}}={{0,2}}; )?webvpn={COOKIE_CHARS}{{1,3000}}\Z")
+MAX_COOKIE = 4000
 PIN_RE = re.compile(r"^pin-sha256:[A-Za-z0-9+/]{43}=\Z")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 PROPOSAL_RE = re.compile(r"^(?!-)[a-z0-9_-]{1,200}\Z")
@@ -49,6 +61,8 @@ MAX_SECRET = 8192                                       # the helper's limit for
 TOP_KEYS = ("version", "kind", "host", "port", "engine", "auth", "otp", "username", "realm",
             "servercert", "trusted_cert", "client_cert", "client_key", "routing", "dns", "ipsec")
 IPSEC_KEYS = ("profile", "identity", "remote_identity", "ike_proposal", "esp_proposal")
+# Only in Cisco AnyConnect profiles: for any other kind they are unknown keys (the helper agrees).
+CISCO_KEYS = ("authgroup", "usergroup", "useragent", "csd")
 
 
 # The helper's BAD_CATEGORIES: also lone surrogates, private use and unassigned code points.
@@ -76,6 +90,20 @@ def _text_ok(value: str, what: str, limit: int = 256):
         raise ValueError(f"The {what} contains control characters.")
     if value.startswith("-"):
         raise ValueError(f"The {what} must not start with '-'.")
+
+
+def cisco_cookie(value: str) -> str:
+    """The Cisco session in the form the helper accepts: a bare token gets "webvpn=".
+    ValueError (without the value) if it is not one."""
+    if not isinstance(value, str):
+        raise ValueError("The Cisco session cookie is not valid.")
+    if "webvpn=" not in value and "openconnect_strapkey=" not in value:
+        if value.startswith(("SVPNCOOKIE=", "MRHSession=")):    # another kind's session
+            raise ValueError("The Cisco session cookie is not valid.")
+        value = "webvpn=" + value
+    if len(value) > MAX_COOKIE or not CISCO_COOKIE_RE.match(value):
+        raise ValueError("The Cisco session cookie is not valid.")
+    return value
 
 
 def valid_host(host: str) -> bool:
@@ -173,6 +201,11 @@ class TunnelConfig:
     networks: list = field(default_factory=list)
     dns: bool = True
     ipsec: IpsecSettings | None = None
+    # Cisco AnyConnect only
+    authgroup: str = ""           # the group's label as the server lists it; "" = asked if several
+    usergroup: str = ""           # group URL path (vpn.example.com/<usergroup>)
+    useragent: str = ""           # "" = openconnect's own
+    csd: bool = False             # send a HostScan report (csd-post.sh)
 
     def __post_init__(self):
         if not self.engine and isinstance(self.kind, str) and self.kind in ENGINES:
@@ -235,6 +268,7 @@ class TunnelConfig:
             raise ValueError("A realm can only be set for FortiGate SSL VPN.")
         if not REALM_RE.match(self.realm):
             raise ValueError("The realm may contain only letters, digits and . _ ~ -")
+        self._validate_cisco()
         if self.servercert and not PIN_RE.match(self.servercert):
             raise ValueError("The saved server certificate pin is invalid.")
         if self.trusted_cert and not SHA256_RE.match(self.trusted_cert):
@@ -258,6 +292,28 @@ class TunnelConfig:
             self._validate_ipsec()
         elif self.ipsec is not None:
             raise ValueError("IPsec settings belong only to FortiGate IPsec profiles.")
+
+    def _validate_cisco(self):
+        for name in ("authgroup", "usergroup", "useragent"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"Invalid value for '{name}'.")
+        if not isinstance(self.csd, bool):
+            raise ValueError("Invalid value for 'csd'.")
+        if self.kind != "cisco":
+            if self.authgroup or self.usergroup or self.useragent or self.csd:
+                raise ValueError("Group, group URL path, user agent and HostScan apply only "
+                                 "to Cisco AnyConnect.")
+            return
+        _text_ok(self.authgroup, "group")
+        if not USERGROUP_RE.match(self.usergroup) or self.usergroup in (".", ".."):
+            raise ValueError("The group URL path may contain only letters, digits and . _ ~ - "
+                             "(e.g. employees for vpn.example.com/employees).")
+        ua = self.useragent
+        if ua and (not USERAGENT_RE.match(ua) or ua.startswith("-") or ua != ua.strip(" ")):
+            raise ValueError("The user agent may contain only plain ASCII characters (at most 128), "
+                             "must not start with '-' and must not begin or end with a space.")
+        if self.csd and self.auth == "saml":
+            raise ValueError("A HostScan report cannot be sent with single sign-on.")
 
     def _validate_routing(self, ipsec: bool):
         if self.mode not in ROUTING_MODES:
@@ -315,6 +371,8 @@ class TunnelConfig:
             "routing": {"mode": self.mode, "networks": list(self.networks)},
             "dns": self.dns,
         }
+        if self.kind == "cisco":
+            data.update({k: getattr(self, k) for k in CISCO_KEYS})
         if self.ipsec is not None:
             data["ipsec"] = self.ipsec.to_json()
         return data
@@ -324,7 +382,7 @@ class TunnelConfig:
         """Build from parsed tunnel.json; strict about keys and types. Validates."""
         if not isinstance(data, dict):
             raise ValueError("The profile settings are not a JSON object.")
-        unknown = set(data) - set(TOP_KEYS)
+        unknown = set(data) - set(TOP_KEYS) - set(CISCO_KEYS if data.get("kind") == "cisco" else ())
         if unknown:
             raise ValueError("Unknown setting(s) in the profile: " + ", ".join(sorted(unknown))[:200])
         if type(data.get("version")) is not int or data.get("version") != VERSION:
@@ -353,7 +411,8 @@ class TunnelConfig:
                   trusted_cert=data.get("trusted_cert", ""),
                   client_cert=data.get("client_cert", ""), client_key=data.get("client_key", ""),
                   mode=routing.get("mode", "split"), networks=routing.get("networks", []),
-                  dns=data.get("dns", True), ipsec=ipsec)
+                  dns=data.get("dns", True), ipsec=ipsec,
+                  **{k: data[k] for k in CISCO_KEYS if k in data})
         if kind == "fortinet-ipsec" and ipsec is None:
             raise ValueError("IPsec settings are missing in the profile.")
         if kind != "fortinet-ipsec":

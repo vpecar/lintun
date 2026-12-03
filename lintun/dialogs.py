@@ -285,6 +285,22 @@ class ProfileSettingsDialog(_Base):
 
         self.traffic = self.networks = self.forget_cert = self.forget_psk = None
         self.ike_proposal = self.esp_proposal = None
+        self.group = self.usergroup = self.useragent = self.csd = None
+        if tunnel is not None and tunnel.get('kind') == 'cisco':
+            self.group = _field(tunnel.get('authgroup', ''))
+            self.group.setPlaceholderText('server’s default if empty')
+            self.group.setToolTip('The group as the server lists it. Empty: the server’s default group; '
+                                  'if it has none that signs in this way, you choose one when connecting.')
+            self.add_field('Group', self.group)
+            self.usergroup = _field(tunnel.get('usergroup', ''))
+            self.usergroup.setPlaceholderText('optional')
+            self.usergroup.setToolTip('Only if your address has a path, e.g. vpn.example.com/employees '
+                                      '→ employees')
+            self.add_field('Group URL path', self.usergroup)
+            self.useragent = _field(tunnel.get('useragent', ''))
+            self.useragent.setPlaceholderText('optional')
+            self.useragent.setToolTip('Advanced: only if the server refuses openconnect.')
+            self.add_field('User agent', self.useragent)
         self.error_bar = self.error_text = None
         if tunnel is None:
             hint = ('Routes all name lookups through the VPN while connected.' if dns_available else
@@ -333,6 +349,13 @@ class ProfileSettingsDialog(_Base):
                                      'Names in the VPN’s domains are looked up through the VPN.')
                 self.dns.setChecked(bool(tunnel.get('dns', True)))
             self.lay.addWidget(self.dns)
+            if self.group is not None and tunnel.get('auth') != 'saml':
+                self.csd = SwitchRow('Send HostScan report',
+                                     'Only if the server requires a HostScan (posture) check. '
+                                     'openconnect’s csd-post.sh sends a generic report, to port 443 '
+                                     'only.')
+                self.csd.setChecked(bool(tunnel.get('csd')))
+                self.lay.addWidget(self.csd)
             if tunnel.get('servercert') or tunnel.get('trusted_cert'):
                 self.forget_cert = SwitchRow('Forget the trusted server certificate',
                                              'You are asked to check the certificate again on the next connect.')
@@ -343,6 +366,7 @@ class ProfileSettingsDialog(_Base):
                 self.lay.addWidget(self.forget_psk)
             self.error_bar, self.error_text = _error_bar()
             self.lay.addWidget(self.error_bar)
+        self._cisco_initial = self._cisco_now()
         self.add_buttons('Save')
 
     def _traffic_changed(self, mode: str):
@@ -370,6 +394,23 @@ class ProfileSettingsDialog(_Base):
             return '', ''
         return (clean_proposal(self.ike_proposal.text(), 'IKE proposal'),
                 clean_proposal(self.esp_proposal.text(), 'ESP proposal'))
+
+    def _cisco_now(self) -> dict:
+        if getattr(self, 'group', None) is None:
+            return {}
+        out = {'authgroup': self.group.text().strip(), 'usergroup': self.usergroup.text().strip().strip('/'),
+               'useragent': self.useragent.text().strip()}
+        if self.csd is not None:
+            out['csd'] = self.csd.isChecked()
+        return out
+
+    def cisco_values(self) -> dict:
+        """The Cisco settings changed in this dialog, as tunnel.json values ({} for the
+        other kinds)."""
+        out = self._cisco_now()
+        # Only what the user changed here: a connection may have saved a value (e.g. the
+        # group chosen while signing in) while the dialog was open.
+        return {k: v for k, v in out.items() if v != self._cisco_initial.get(k)}
 
     def username_changed(self) -> bool:
         return self.username.text().strip() != self.username_initial.strip()

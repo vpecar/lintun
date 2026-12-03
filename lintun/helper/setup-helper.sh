@@ -7,7 +7,8 @@
 # then only the polkit policy is added or removed. Otherwise (source install)
 # the helper is copied to /usr/local/libexec/lintun first, together with the files
 # it uses: dns-resolved.sh (OpenVPN DNS), tunnel-script.sh (openconnect's
-# routes/DNS script for FortiGate and F5) and charon-cmd.conf (FortiGate IPsec).
+# routes/DNS script for FortiGate, F5 and Cisco) and charon-cmd.conf (FortiGate
+# IPsec).
 # The helper only uses these if they are root-owned and not writable by others.
 set -eu
 SRC=$(cd "$(dirname "$0")" && pwd)
