@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Test stand-in for "lintun-helper tunnel <id> <tunnel.json>" (and "stop <id>"):
+a fake supervisor speaking the JSON-lines socket protocol, without root and
+without a real VPN program.
+
+Files go to $FAKE_HELPER_DIR (<id>.sock, <id>.pid, <id>.log). The secrets line
+read from stdin is saved to <id>.secrets so tests can check what the GUI sent.
+$FAKE_TUNNEL_MODE:
+  ok         connecting -> connected (default)
+  prompt     asks "Two-factor authentication token: " first (answer 123456)
+  badcookie  the server "rejects" the cookie (error code=cookie)
+  cert       the gateway certificate is not trusted (cert event) unless the
+             profile's trusted_cert or the servercert in use (the secrets' one
+             first, then the profile's: like the real helper) matches
+  prompt-cert  asks "Enter PEM pass phrase: " (answer 123456) and then behaves
+             like "cert" (openfortivpn reads the key before checking the gateway)
+  fail       the VPN program "fails" before connecting (error code=engine)
+$FAKE_GATEWAY_SHA / $FAKE_GATEWAY_PIN: the gateway's certificate (default below).
+Like the real helper's validate_tunnel, a missing user name for openfortivpn
+password sign-in or IPsec is a config error; prompt ids restart at p1 per run.
+"""
+import ctypes, json, os, selectors, signal, socket, sys, time
+
+ctypes.CDLL(None).prctl(15, b"lintun-helper", 0, 0, 0)  # PR_SET_NAME, comm like the real helper
+d = os.environ["FAKE_HELPER_DIR"]
+mode = os.environ.get("FAKE_TUNNEL_MODE", "ok")
+CERT_SHA = os.environ.get("FAKE_GATEWAY_SHA") or \
+    "4a5178db2ed4de3e737b62e03592e62a9675bc5a76234f0887c87f96b9b4facc"
+CERT_PIN = os.environ.get("FAKE_GATEWAY_PIN") or "pin-sha256:EMh/uvg71yjm3mA43QMGXUxBEs79g7eSG1VVztM6fLs="
+
+if len(sys.argv) == 3 and sys.argv[1] == "stop":
+    os.kill(int(open(f"{d}/{sys.argv[2]}.pid").read()), signal.SIGTERM)
+    sys.exit(0)
+if len(sys.argv) != 4 or sys.argv[1] != "tunnel":
+    print("usage: tunnel-helper tunnel <id> <config>", file=sys.stderr)
+    sys.exit(2)
+pid_id, cfg_path = sys.argv[2], sys.argv[3]
+
+# 1. secrets: one JSON line on stdin (EOF without a line = {})
+sel = selectors.DefaultSelector()
+sel.register(sys.stdin.buffer, selectors.EVENT_READ)
+raw = sys.stdin.buffer.readline(65537) if sel.select(10) else b""
+sel.close()
+secrets = json.loads(raw) if raw.strip() else {}
+cfg = json.load(open(cfg_path))
+os.makedirs(d, exist_ok=True)
+with open(f"{d}/{pid_id}.secrets", "w") as f:
+    json.dump(secrets, f)
+
+sock_path, pid_path, log_path = (f"{d}/{pid_id}.{e}" for e in ("sock", "pid", "log"))
+for p in (sock_path, pid_path, log_path):
+    try: os.unlink(p)
+    except FileNotFoundError: pass
+logf = open(log_path, "w", buffering=1)
+open(pid_path, "w").write(str(os.getpid()))
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(sock_path)
+srv.listen(4)
+srv.setblocking(False)
+
+history, clients, prompts = [], [], {}
+state = {"t": "state", "state": "starting", "detail": "Starting…", "ip": "", "ip6": "",
+         "dev": "", "remote": "", "since": None}
+quit_at = None
+
+def send(c, msg):
+    try:
+        c.sendall((json.dumps(msg) + "\n").encode())
+    except OSError:
+        drop(c)
+
+def drop(c):
+    if c in clients:
+        clients.remove(c)
+        try: sel2.unregister(c)
+        except (KeyError, ValueError): pass
+        c.close()
+
+def bcast(msg):
+    for c in list(clients):
+        send(c, msg)
+
+def log(line):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + line
+    history.append(line)
+    logf.write(line + "\n")
+    bcast({"t": "log", "line": line})
+
+def set_state(name, **kw):
+    state.update(state=name, **kw)
+    bcast(state)
+
+def error(code, message):
+    log("ERROR: " + message)
+    bcast({"t": "error", "code": code, "message": message})
+
+def finish():
+    global quit_at
+    if quit_at is None:
+        set_state("disconnecting", detail="Disconnecting…")
+        log("Session ended")
+        set_state("exited", detail="", since=None)
+        quit_at = time.monotonic() + 0.1
+
+running = [True]
+signal.signal(signal.SIGTERM, lambda *a: finish())
+
+sel2 = selectors.DefaultSelector()
+sel2.register(srv, selectors.EVENT_READ)
+log(f"Lintun helper (fake) for {cfg['kind']} via {cfg['engine']}")
+set_state("connecting", detail=f"Connecting to {cfg['host']}…")
+
+steps = []          # (time, action), filled below
+t0 = time.monotonic()
+cookie = secrets.get("cookie", "")
+
+def cert_untrusted():
+    return cfg.get("trusted_cert") != CERT_SHA and \
+        (secrets.get("servercert") or cfg.get("servercert")) != CERT_PIN
+
+def cert_fail():
+    bcast({"t": "cert", "sha256": CERT_SHA, "pin": CERT_PIN, "host": cfg["host"]})
+    error("cert", "The VPN server's certificate is not trusted.")
+    finish()
+
+def prompt(text):
+    pid = f"p{len(asked) + 1}"
+    asked.append(pid)
+    prompts[pid] = {"t": "prompt", "id": pid, "text": text, "echo": False}
+    bcast(prompts[pid])
+
+asked = []
+needs_user = cfg["kind"] == "fortinet-ipsec" or (cfg["engine"] == "openfortivpn"
+                                                  and cfg.get("auth") == "password")
+if needs_user and not cfg.get("username"):
+    steps.append((0.3, lambda: (error("config", "The user name is missing."), finish())))
+elif mode == "badcookie" or cookie.endswith("=BAD"):
+    steps.append((0.3, lambda: (error("cookie", "The server did not accept the sign-in session "
+                                                 "(it may have expired)."), finish())))
+elif mode == "fail":
+    steps.append((0.3, lambda: (error("engine", "openconnect: Unknown error; exiting."), finish())))
+elif mode == "cert" and cert_untrusted():
+    steps.append((0.3, cert_fail))
+elif mode == "prompt":
+    steps.append((0.3, lambda: prompt("Two-factor authentication token: ")))
+elif mode == "prompt-cert":
+    steps.append((0.3, lambda: prompt("Enter PEM pass phrase: ")))
+else:
+    steps.append((0.3, lambda: connect()))
+
+def connect():
+    log("Tunnel is up and running.")
+    set_state("connected", detail="Connected", ip="10.11.12.13", dev="tunlc00",
+              remote="203.0.113.9", since=time.time())
+
+def answer(msg):
+    p = prompts.pop(msg.get("id"), None)
+    if not p:
+        return
+    if msg.get("value") == "123456":
+        log("Token accepted")
+        if mode == "prompt-cert" and cert_untrusted():
+            return cert_fail()
+        connect()
+    else:
+        error("auth", "The one-time code was not accepted.")
+        finish()
+
+bufs = {}
+last_bytes = 0
+while True:
+    now = time.monotonic()
+    if quit_at is not None and now >= quit_at:
+        break
+    for due, action in list(steps):
+        if now - t0 >= due:
+            steps.remove((due, action))
+            action()
+    if state["state"] == "connected" and now - last_bytes > 0.3:
+        last_bytes = now
+        bcast({"t": "bytes", "in": 4096, "out": 2048})
+    for key, _ in sel2.select(0.05):
+        if key.fileobj is srv:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            clients.append(c)
+            bufs[c] = b""
+            sel2.register(c, selectors.EVENT_READ)
+            send(c, {"t": "hello", "version": 1, "kind": cfg["kind"], "engine": cfg["engine"],
+                     "pid": os.getpid()})
+            for line in history[-1000:]:
+                send(c, {"t": "log", "line": line})
+            for p in prompts.values():
+                send(c, p)
+            send(c, state)
+            send(c, {"t": "end"})
+            continue
+        c = key.fileobj
+        try:
+            data = c.recv(65536)
+        except OSError:
+            data = b""
+        if not data:
+            drop(c)                 # a client going away is not a stop
+            continue
+        bufs[c] = bufs.get(c, b"") + data
+        while b"\n" in bufs[c]:
+            line, bufs[c] = bufs[c].split(b"\n", 1)
+            msg = json.loads(line)
+            if msg.get("cmd") == "stop":
+                log("Stop requested")
+                finish()
+            elif msg.get("cmd") == "cancel":
+                prompts.clear()
+                finish()
+            elif msg.get("cmd") == "answer":
+                answer(msg)
+
+for c in list(clients):
+    drop(c)
+srv.close()
+for p in (sock_path, pid_path):
+    try: os.unlink(p)
+    except FileNotFoundError: pass

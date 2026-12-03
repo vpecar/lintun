@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Fake openconnect 9.12 (fortinet/f5) for tests: no network, no root.
+
+--authenticate: speaks the real prompt (stderr, no newline) and stdout formats:
+  COOKIE='…' HOST='…' CONNECT_URL='…' FINGERPRINT='pin-sha256:…' RESOLVE=…
+Connect mode (--cookie-on-stdin): reads the cookie line, prints realistic --timestamp
+lines, runs --script (via /bin/sh -c, like the real one) for pre-init/connect with a
+realistic vpnc-script environment, waits for SIGINT/SIGTERM (or SIGHUP), runs the
+disconnect phase and exits like openconnect does.
+
+Environment knobs (all optional):
+  FAKE_OC_MODE      ok | badcookie | sslfail | drop
+  FAKE_OC_PASSWORD  accepted password (default "secret")
+  FAKE_OC_USER      accepted user name (default "alice")
+  FAKE_OC_2FA       "1": FortiToken step ("Code: "), accepted code FAKE_OC_CODE (default 123456)
+  FAKE_OC_CERT      "untrusted": the gateway certificate fails verification unless pinned
+  FAKE_OC_PIN       the gateway's pin (default pin-sha256:EMh/…)
+  FAKE_OC_SPLIT     server split routes, e.g. "10.9.0.0/255.255.0.0" (default: none = default route)
+  FAKE_OC_DNS       DNS servers (default "10.0.0.53")
+  FAKE_OC_DOMAIN    search domain(s) (default "corp.example")
+  FAKE_OC_IP        assigned address (default 10.212.134.200)
+  FAKE_OC_NORESOLVE "1": print the bare "RESOLVE=" (no address known)
+  FAKE_ARGV_FILE    if set, argv and the LINTUN_* environment are written there as JSON
+"""
+import json, os, signal, subprocess, sys, time
+
+E = os.environ.get
+PIN = E("FAKE_OC_PIN", "pin-sha256:EMh/uvg71yjm3mA43QMGXUxBEs79g7eSG1VVztM6fLs=")
+args = sys.argv[1:]
+
+
+def opt(name, default=None):
+    for i, a in enumerate(args):
+        if a == name and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
+
+
+def err(msg, end="\n"):
+    sys.stderr.write(msg + end)
+    sys.stderr.flush()
+
+
+def ts(msg, stream=sys.stdout):
+    stream.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
+    stream.flush()
+
+
+def ask(prompt):
+    err(prompt, end="")
+    line = sys.stdin.readline()
+    if not line:
+        err("")
+        err("Failed to complete authentication")   # fgets() error/EOF
+        sys.exit(1)
+    return line.rstrip("\n")
+
+
+if E("FAKE_ARGV_FILE"):
+    with open(E("FAKE_ARGV_FILE"), "w") as f:
+        json.dump({"argv": sys.argv, "env": {k: v for k, v in os.environ.items()
+                                            if k.startswith("LINTUN_") or k in ("PATH", "LC_ALL")}}, f)
+
+proto = opt("--protocol", "anyconnect")
+url = next((a for a in args if a.startswith("https://")), "")
+hostport = url.split("://", 1)[1].split("/", 1)[0] if url else ""
+if hostport.startswith("["):
+    host = hostport[1:].split("]")[0]
+elif hostport.count(":") == 1:
+    host = hostport.split(":")[0]
+else:
+    host = hostport
+mode = E("FAKE_OC_MODE", "ok")
+pinned = opt("--servercert")
+
+
+def tls(stream_ts):
+    """Connect + certificate check; returns False when the certificate is refused."""
+    if E("FAKE_OC_CERT") != "untrusted" and not pinned:
+        return True
+    if pinned and pinned == PIN:
+        return True
+    if pinned:
+        err(f"None of the 1 fingerprint(s) specified via --servercert match server's certificate: {PIN}")
+        return False
+    err("Server certificate verify failed: signer not found")
+    if "--non-inter" in args or "--authenticate" not in args:
+        err("")
+        err(f'Certificate from VPN server "{host}" failed verification.')
+        err("Reason: signer not found")
+        err("To trust this server in future, perhaps add this to your command line:")
+        err(f"    --servercert {PIN}")
+        err("SSL connection failure: Error in the certificate.")
+        return False
+    err("")
+    err(f'Certificate from VPN server "{host}" failed verification.')
+    err("Reason: signer not found")
+    err("To trust this server in future, perhaps add this to your command line:")
+    err(f"    --servercert {PIN}")
+    while True:
+        a = ask("Enter 'yes' to accept, 'no' to abort; anything else to view: ")
+        if a == "yes":
+            return True
+        if a == "no":
+            err("SSL connection failure: Error in the certificate.")
+            return False
+        err("-----BEGIN CERTIFICATE-----\nMIIB...fake...\n-----END CERTIFICATE-----")
+
+
+# ------------------------------------------------------------------ --authenticate
+if "--authenticate" in args:
+    err(f"GET {url}")
+    err(f"Connected to 203.0.113.10:{hostport.rsplit(':', 1)[-1] if hostport.count(':') == 1 else 443}")
+    err(f"SSL negotiation with {host}")
+    if not tls(False):
+        err(f"Failed to open HTTPS connection to {host}")
+        err("Failed to complete authentication")
+        sys.exit(1)
+    err(f"Connected to HTTPS on {host} with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)")
+    err("Got HTTP response: HTTP/1.1 302 Found")
+    want_user, want_pw = E("FAKE_OC_USER", "alice"), E("FAKE_OC_PASSWORD", "secret")
+    user = opt("-u") or opt("--user")
+    if proto == "f5":
+        err(f"GET https://{hostport}/my.policy")
+        err("Secure Logon for Test")
+        while True:
+            u = user if user else ask("username:")
+            p = ask("password:")
+            err(f"POST https://{hostport}/my.policy")
+            if u == want_user and p == want_pw:
+                break
+            err("auth_form")
+            err("The username or password is not correct. Please try again.")
+            user = None
+        if E("FAKE_OC_2FA") == "1":
+            err("auth_form")
+            err("Enter your OTP")
+            while ask("_F5_challenge:") != E("FAKE_OC_CODE", "123456"):
+                err(f"POST https://{hostport}/my.policy")
+                err("auth_form")
+                err("Enter your OTP")
+            err(f"POST https://{hostport}/my.policy")
+        err("Got HTTP response: HTTP/1.1 302 Found")
+        err(f"GET https://{hostport}/vdesk/webtop.eui")
+        cookie = "MRHSession=f5sess0123456789; F5_ST=1z1z1z1700000000z604800"
+    else:
+        err(f"GET https://{hostport}/remote/login?lang=en")
+        if user is None:
+            user = ask("Username: ")
+        while True:
+            p = ask("Password: ")
+            err(f"POST https://{hostport}/remote/logincheck")
+            if user == want_user and p == want_pw:
+                break
+            err("Got HTTP response: HTTP/1.1 405 Method Not Allowed")
+            err("Unexpected 405 result from server")
+            err("Invalid credentials; try again.")          # and it asks forever
+        if E("FAKE_OC_2FA") == "1":
+            err("Please enter FortiToken code or push")
+            while ask("Code: ") != E("FAKE_OC_CODE", "123456"):
+                err(f"POST https://{hostport}/remote/logincheck")
+                err("Got HTTP response: HTTP/1.1 405 Method Not Allowed")
+                err("Unexpected 405 result from server")
+                err("Invalid credentials; try again.")
+                err("Please enter FortiToken code or push")
+            err(f"POST https://{hostport}/remote/logincheck")
+        cookie = "SVPNCOOKIE=AbC123%2Bxyz=="
+    print(f"COOKIE='{cookie}'")
+    print(f"HOST='{host}'")
+    print(f"CONNECT_URL='https://{hostport}/'")
+    print(f"FINGERPRINT='{PIN}'")
+    if E("FAKE_OC_NORESOLVE") == "1":
+        print("RESOLVE=", end="")                           # unquoted, no newline
+    else:
+        addr = host if host.replace(".", "").isdigit() else "203.0.113.10"
+        print(f"RESOLVE='{host}:{addr}'")
+    sys.stdout.flush()
+    sys.exit(0)
+
+# ------------------------------------------------------------------ connect mode
+if "--cookie-on-stdin" not in args:
+    err("Failed to complete authentication")
+    sys.exit(1)
+cookie = sys.stdin.readline().strip()
+ts(f"GET https://{hostport}/" + ("vdesk/vpn/index.php3?outform=xml&client_version=2.0"
+                                 if proto == "f5" else "remote/fortisslvpn_xml?dual_stack=1"))
+ts(f"Connected to 203.0.113.10:{hostport.rsplit(':', 1)[-1] if ':' in hostport else 443}")
+ts(f"SSL negotiation with {host}")
+if not cookie:
+    err("Failed to complete authentication")
+    sys.exit(1)
+if not tls(True) or mode == "sslfail":
+    err("Creating SSL connection failed")
+    ts("Unknown error; exiting.", sys.stderr)
+    sys.exit(1)
+ts(f"Connected to HTTPS on {host} with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)")
+if mode == "badcookie" or "bad" in cookie:
+    if proto == "f5":
+        ts("Got HTTP response: HTTP/1.1 302 Found")
+        err("Failed to find VPN profile parameters")
+        err("Creating SSL connection failed")
+        ts("Unknown error; exiting.", sys.stderr)
+        sys.exit(1)
+    ts("Got HTTP response: HTTP/1.1 403 Forbidden")
+    ts("Fortinet server is rejecting request for connection options. This has been observed after "
+       "reconnection in some cases. Please report results to <openconnect-devel@lists.infradead.org>,"
+       " or see these discussions:", sys.stderr)
+    ts("Cookie was rejected by server; exiting.", sys.stderr)
+    sys.exit(2)
+
+ip = E("FAKE_OC_IP", "10.212.134.200")
+dns = E("FAKE_OC_DNS", "10.0.0.53").split()
+dom = E("FAKE_OC_DOMAIN", "corp.example")
+split = E("FAKE_OC_SPLIT", "").split()
+if proto == "f5":
+    ts("Idle timeout is 30 minutes")
+    ts("Got SplitTunneling0 value of 1")
+    for r in split:
+        ts(f"Got split include route {r}")
+    if not split:
+        ts("Got default routes")
+    for d in dns:
+        ts(f"Got DNS server {d}")
+    ts(f"Got search domain {dom}")
+    ts("DTLS is enabled on port 4433")
+    ts(f"Got Legacy IP address {ip}")
+else:
+    ts("DTLS is enabled on port 443")
+    ts("Idle timeout is 480 minutes.")
+    ts(f"Got Legacy IP address {ip}")
+    for d in dns:
+        ts(f"Got IPv4 DNS server {d}")
+    ts(f"Got search domain {dom}")
+    for r in split:
+        ts(f"Got IPv4 route {r}")
+    ts("Received split routes; not setting default Legacy IP route" if split else
+       "No split routes received; setting default Legacy IP route")
+ts(f"Configured as {ip}, with SSL connected and DTLS in progress")
+
+dev = opt("-i") or opt("--interface") or "tun0"
+script = opt("--script") or opt("-s")
+env = dict(os.environ, TUNDEV=dev, VPNGATEWAY="203.0.113.10", VPNPID=str(os.getpid()),
+           LOG_LEVEL="2", INTERNAL_IP4_MTU="1354", INTERNAL_IP4_ADDRESS=ip,
+           INTERNAL_IP4_DNS=" ".join(dns), CISCO_DEF_DOMAIN=dom, IDLE_TIMEOUT="1800")
+if split:
+    env["CISCO_SPLIT_INC"] = str(len(split))
+    for i, r in enumerate(split):
+        a, m = r.split("/")
+        env[f"CISCO_SPLIT_INC_{i}_ADDR"] = a
+        env[f"CISCO_SPLIT_INC_{i}_MASK"] = m
+        env[f"CISCO_SPLIT_INC_{i}_MASKLEN"] = str(bin(int.from_bytes(bytes(map(int, m.split("."))), "big")).count("1"))
+else:
+    env.update(INTERNAL_IP4_NETMASK="0.0.0.0", INTERNAL_IP4_NETADDR="0.0.0.0", INTERNAL_IP4_NETMASKLEN="0")
+if "--disable-ipv6" not in args:
+    env.update(INTERNAL_IP6_NETMASK="fd00:1::5/64", INTERNAL_IP6_ADDRESS="fd00:1::5")
+
+
+def run_script(reason):
+    if not script:
+        return
+    r = subprocess.run(["/bin/sh", "-c", script], env=dict(env, reason=reason))
+    if r.returncode > 0:
+        ts(f"Script '{script}' returned error {r.returncode}", sys.stderr)
+    elif r.returncode < 0:
+        ts(f"Script '{script}' exited abnormally ({-r.returncode:x})", sys.stderr)
+
+
+got = []
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, lambda n, f: got.append(n))
+run_script("pre-init")
+run_script("connect")
+deadline = time.time() + (0.5 if mode == "drop" else 3600)
+while not got and time.time() < deadline:
+    time.sleep(0.05)
+if not got:                                                    # mode "drop"
+    ts("Server terminates with reason: idle timeout")
+    run_script("disconnect")
+    ts("Session terminated by server; exiting.", sys.stderr)
+    sys.exit(1)
+if got[0] == signal.SIGHUP:
+    run_script("disconnect")
+    ts("User detached from session (SIGHUP); exiting.")
+    sys.exit(0)
+ts("Logout successful.")
+run_script("disconnect")
+ts("User cancelled (SIGINT/SIGTERM); exiting.")
+sys.exit(0)

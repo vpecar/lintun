@@ -1,0 +1,461 @@
+#!/usr/bin/python3 -I
+# lintun-sso: the single sign-on (SAML) window of Lintun.
+#
+# A small browser in its own process (GTK 3 + WebKit2GTK 4.1, system packages
+# python3-gi, gir1.2-webkit2-4.1, gir1.2-soup-3.0); it never imports Qt. Lintun
+# runs it as the user:  /usr/bin/python3 -I lintun-sso '<json>'
+#   {
+#     "url":           "https://vpn.example.com/remote/saml/start?redirect=1",  (required, https)
+#     "kind":          "fortinet" | "f5" | "",   (enables the gateway-specific rules below)
+#     "cookie_origin": "https://vpn.example.com/",  (URI whose cookies are checked; default: origin of url)
+#     "cookies":       ["SVPNCOOKIE"],              (ALL must exist and be non-empty -> done)
+#     "url_regex":     "/sslvpn/portal(/|\\.html)", (optional extra condition on the current URI)
+#     "pin_sha256":    "ab12...",   (optional sha256 of the gateway certificate (DER), hex: allows
+#                                    exactly that certificate, only for the gateway host)
+#     "profile":       "1a2b3c4d5e6f",  (persistent data under ~/.local/share/lintun/sso/<profile>,
+#                                        so identity-provider "remember me" works; omitted = ephemeral)
+#     "user_agent":    null, "title": "Lintun - Sign in",
+#     "timeout":       600,         (seconds; 0 = none)
+#     "sandbox":       true         (WebKit web process sandbox; Lintun retries once without it
+#                                    if the web process cannot start)
+#   }
+# FortiGate: the gateway ends the SAML login by redirecting to
+# http://127.0.0.1:<port>/?id=<ID> (FortiClient "external browser" flow). That
+# navigation is never loaded: the id is exchanged here for the SVPNCOOKIE with
+# GET https://<gateway>/remote/saml/auth_id?id=<ID> (pinned certificate, no
+# cookie), like openfortivpn >= 1.23. The portal page + SVPNCOOKIE in the cookie
+# jar is accepted as well (older flow).
+# F5: done when MRHSession and F5_ST exist; logout pages are never loaded.
+#
+# stdout: exactly one JSON line:
+#   success   {"cookies": {"NAME": "VALUE", ...}, "uri": "<last uri>", "cert": "<base64 DER of the
+#              gateway certificate, if known>"}
+#   TLS error {"error": "tls", "host": "...", "sha256": "<hex>", "flags": N, "cert": "<base64 DER>"}
+#   other     {"error": "...", "message": "...", ...}
+# exit: 0 ok, 1 closed by user / SIGTERM, 2 bad arguments, 3 TLS certificate not trusted,
+#       4 timeout, 5 web process died ({"early": true} if before any page loaded),
+#       6 cannot open a display, 7 the gateway rejected the sign-in, 8 packages missing,
+#       >=128 crash
+import base64
+import hashlib
+import http.client
+import json
+import os
+import re
+import signal
+import ssl
+import sys
+import threading
+from urllib.parse import parse_qs, urlsplit
+
+os.umask(0o077)
+(EXIT_OK, EXIT_CLOSED, EXIT_ARGS, EXIT_TLS, EXIT_TIMEOUT, EXIT_CRASH, EXIT_DISPLAY, EXIT_AUTH,
+ EXIT_DEPS) = range(9)
+SAML_ID_RE = re.compile(r"[A-Za-z0-9-]{1,1023}")
+F5_LOGOUT_RE = re.compile(r"^/(vdesk/hangup\.php3|my\.logout\.php3)")
+
+# Keep a private copy of stdout for the result; route fd 1 to stderr so no
+# library chatter can corrupt the result channel.
+_result_fd = os.dup(1)
+os.dup2(2, 1)
+_result = os.fdopen(_result_fd, "w", encoding="utf-8")
+finished = False
+
+
+def log(msg):
+    print("lintun-sso: " + msg, file=sys.stderr, flush=True)
+
+
+def finish(code, payload=None):
+    global finished
+    if finished:
+        return
+    finished = True
+    if payload is not None:
+        _result.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        _result.flush()
+    os._exit(code)   # do not wait for WebKit teardown
+
+
+def die(code, msg=None, payload=None):
+    if msg:
+        log(msg)
+    finish(code, payload)
+
+
+try:
+    cfg = json.loads(sys.argv[1])
+    if not isinstance(cfg, dict):
+        raise ValueError("arguments must be a JSON object")
+    url = cfg["url"]
+    if not isinstance(url, str) or urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
+        raise ValueError("url must be https")
+    kind = cfg.get("kind") or ""
+    if kind not in ("", "fortinet", "f5"):
+        raise ValueError("unknown kind")
+    origin = cfg.get("cookie_origin") or "{0.scheme}://{0.netloc}/".format(urlsplit(url))
+    if urlsplit(origin).scheme != "https" or not urlsplit(origin).hostname:
+        raise ValueError("cookie_origin must be https")
+    want = list(cfg.get("cookies") or [])
+    if not want or not all(isinstance(n, str) and n for n in want):
+        raise ValueError("cookies must be a non-empty list of names")
+    url_re = re.compile(cfg["url_regex"]) if cfg.get("url_regex") else None
+    pin = (cfg.get("pin_sha256") or "").lower().replace(":", "") or None
+    if pin is not None and not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ValueError("pin_sha256 must be 64 hex digits")
+    profile = cfg.get("profile")
+    if profile is not None and (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)
+                                or profile in (".", "..")):
+        raise ValueError("bad profile name")
+    timeout = int(cfg.get("timeout", 600))
+    sandbox = cfg.get("sandbox", True) is not False
+except Exception as e:  # noqa: BLE001
+    die(EXIT_ARGS, "bad arguments: %s" % e)
+
+try:
+    import gi  # noqa: E402
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("WebKit2", "4.1")
+    gi.require_version("Soup", "3.0")
+    from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
+except (ImportError, ValueError) as e:
+    die(EXIT_DEPS, "missing packages (python3-gi, gir1.2-webkit2-4.1, gir1.2-soup-3.0): %s" % e,
+        {"error": "deps", "message": str(e)})
+
+_ok = Gtk.init_check(None)
+if not (_ok[0] if isinstance(_ok, tuple) else _ok):
+    die(EXIT_DISPLAY, "cannot open display", {"error": "display"})
+
+gateway = urlsplit(origin)
+gateway_host = gateway.hostname
+gateway_port = gateway.port or 443
+gateway_der = [None]   # gateway certificate (DER) seen on a successful load
+committed_any = [False]
+exchanging = [False]
+
+
+def b64(der):
+    return base64.b64encode(der).decode() if der else ""
+
+
+# ---- data manager / context -------------------------------------------------
+if profile:
+    base = os.path.join(GLib.get_user_data_dir(), "lintun", "sso", profile)
+    cache = os.path.join(GLib.get_user_cache_dir(), "lintun", "sso", profile)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    os.makedirs(cache, mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)
+    os.chmod(cache, 0o700)
+    dm = WebKit2.WebsiteDataManager(base_data_directory=base, base_cache_directory=cache)
+else:
+    dm = WebKit2.WebsiteDataManager.new_ephemeral()
+dm.set_tls_errors_policy(WebKit2.TLSErrorsPolicy.FAIL)
+ctx = WebKit2.WebContext.new_with_website_data_manager(dm)
+ctx.set_sandbox_enabled(sandbox)       # bubblewrap sandbox for web processes
+if not sandbox:
+    log("warning: running without the web process sandbox")
+ctx.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
+ctx.connect("download-started", lambda c, d: d.cancel())
+cm = dm.get_cookie_manager()
+cm.set_accept_policy(WebKit2.CookieAcceptPolicy.ALWAYS)  # IdPs often need 3rd-party cookies
+if profile:
+    cm.set_persistent_storage(os.path.join(base, "cookies.sqlite"),
+                              WebKit2.CookiePersistentStorage.SQLITE)
+
+settings = WebKit2.Settings(
+    enable_developer_extras=False,
+    allow_file_access_from_file_urls=False,
+    allow_universal_access_from_file_urls=False,
+    javascript_can_access_clipboard=False,
+    javascript_can_open_windows_automatically=False,
+    enable_media_stream=False,
+    enable_webrtc=False,
+    enable_dns_prefetching=False,
+)
+if cfg.get("user_agent"):
+    settings.set_user_agent(str(cfg["user_agent"]))
+
+last_uri = [""]   # last URI seen in any view (main or popup)
+
+
+def on_uri(v, _pspec):
+    last_uri[0] = v.get_uri() or ""
+    check_cookies()
+
+
+def check_cookies(*_a):
+    if not finished and not exchanging[0]:
+        cm.get_cookies(origin, None, on_cookies, None)
+
+
+def on_cookies(manager, res, _data):
+    try:
+        jar = manager.get_cookies_finish(res)
+    except GLib.Error as e:
+        log("get_cookies: %s" % e.message)
+        return
+    found = {}
+    for c in jar:
+        if c.get_name() in want and c.get_value():
+            found[c.get_name()] = c.get_value()
+    if set(found) != set(want) or exchanging[0]:
+        return
+    uri = last_uri[0]
+    if url_re and not url_re.search(uri):
+        return
+    finish(EXIT_OK, {"cookies": found, "uri": uri, "cert": b64(gateway_der[0])})
+
+
+def on_preclean(manager, res, _data):
+    # Persistent profile: delete leftover completion cookies for the gateway so
+    # only values set during THIS login can match. IdP cookies are kept (SSO).
+    try:
+        old = [c for c in manager.get_cookies_finish(res) if c.get_name() in want]
+    except GLib.Error:
+        old = []
+    pending = [len(old)]
+
+    def deleted(m, r, _d):
+        try:
+            m.delete_cookie_finish(r)
+        except GLib.Error as e:
+            log("delete_cookie: %s" % e.message)
+        pending[0] -= 1
+        if pending[0] == 0:
+            view.load_uri(url)
+
+    if not old:
+        view.load_uri(url)
+    for c in old:
+        manager.delete_cookie(c, None, deleted, None)
+
+
+# ---- FortiGate: exchange the SAML id for the session cookie -------------------
+def saml_redirect_id(uri):
+    """The id of FortiGate's final redirect to http://127.0.0.1|localhost:<port>/?id=<ID>."""
+    if kind != "fortinet":
+        return None
+    try:
+        u = urlsplit(uri)
+        host = (u.hostname or "").lower()
+    except ValueError:
+        return None
+    if u.scheme.lower() != "http" or host not in ("127.0.0.1", "localhost") or u.path not in ("", "/"):
+        return None
+    ids = parse_qs(u.query, keep_blank_values=True).get("id")
+    if not ids or len(ids) != 1 or not SAML_ID_RE.fullmatch(ids[0]):
+        return None
+    return ids[0]
+
+
+def exchange(saml_id):
+    """GET /remote/saml/auth_id?id=<ID> on the gateway (fresh TLS connection, no
+    cookie, certificate pinned or CA-verified) and read SVPNCOOKIE. Runs in a thread."""
+    if pin:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False
+        tls.verify_mode = ssl.CERT_NONE
+    else:
+        tls = ssl.create_default_context()
+    conn = http.client.HTTPSConnection(gateway_host, gateway_port, timeout=30, context=tls)
+    try:
+        try:
+            conn.connect()
+        except ssl.SSLCertVerificationError as e:
+            return {"result": "tls", "der": fetch_unverified(), "message": str(e)}
+        der = conn.sock.getpeercert(binary_form=True)
+        if pin and hashlib.sha256(der).hexdigest() != pin:
+            return {"result": "tls", "der": der, "message": "certificate does not match the pin"}
+        conn.request("GET", "/remote/saml/auth_id?id=" + saml_id,
+                     headers={"User-Agent": "Mozilla/5.0 SV1", "Accept": "*/*"})
+        resp = conn.getresponse()
+        body = resp.read(65536).decode("utf-8", "replace")
+        value = ""
+        for header in resp.headers.get_all("Set-Cookie") or []:
+            name, _, rest = header.partition("=")
+            if name.strip() == "SVPNCOOKIE":
+                value = rest.split(";", 1)[0].strip()
+        if resp.status == 200 and value:
+            return {"result": "ok", "cookie": value, "der": der}
+        detail = "HTTP %d" % resp.status
+        m = re.search(r"ret=(\d+)", body)
+        if m:
+            detail += ", ret=" + m.group(1)
+        return {"result": "auth", "message": "no session cookie from the gateway (%s)" % detail}
+    except (OSError, http.client.HTTPException, ssl.SSLError) as e:
+        return {"result": "error", "message": str(e) or e.__class__.__name__}
+    finally:
+        conn.close()
+
+
+def fetch_unverified():
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.check_hostname = False
+    tls.verify_mode = ssl.CERT_NONE
+    try:
+        import socket
+        with socket.create_connection((gateway_host, gateway_port), timeout=15) as raw:
+            with tls.wrap_socket(raw, server_hostname=gateway_host) as s:
+                return s.getpeercert(binary_form=True)
+    except OSError:
+        return None
+
+
+def on_exchanged(res, uri):
+    r = res.get("result")
+    if r == "ok":
+        finish(EXIT_OK, {"cookies": {"SVPNCOOKIE": res["cookie"]}, "uri": uri, "cert": b64(res["der"])})
+    elif r == "tls":
+        der = res.get("der")
+        log("TLS error during the id exchange: %s" % res.get("message"))
+        finish(EXIT_TLS, {"error": "tls", "host": gateway_host,
+                          "sha256": hashlib.sha256(der).hexdigest() if der else "",
+                          "flags": 0, "cert": b64(der)})
+    elif r == "auth":
+        die(EXIT_AUTH, res.get("message"), {"error": "auth", "message": res.get("message", "")})
+    else:
+        die(EXIT_AUTH, "id exchange failed: %s" % res.get("message"),
+            {"error": "exchange", "message": res.get("message", "")})
+    return False
+
+
+def start_exchange(saml_id, uri):
+    if exchanging[0]:
+        return
+    exchanging[0] = True
+    win.set_title("%s - finishing…" % (cfg.get("title") or "Lintun - Sign in"))
+    log("got the SAML id; exchanging it for the session cookie")
+
+    def work():
+        res = exchange(saml_id)
+        GLib.idle_add(on_exchanged, res, uri)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+# ---- policy -----------------------------------------------------------------
+ALLOWED_SCHEMES = {"https", "about", "blob"}   # no http:, file:, data:, custom schemes
+
+
+def on_decide_policy(v, decision, dtype):
+    if dtype in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
+                 WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
+        uri = decision.get_navigation_action().get_request().get_uri() or ""
+        # Must come before the scheme check: this is the http:// completion redirect.
+        saml_id = saml_redirect_id(uri)
+        if saml_id:
+            decision.ignore()
+            start_exchange(saml_id, uri)
+            return True
+        try:
+            u = urlsplit(uri)
+            scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+        except ValueError:
+            decision.ignore()
+            return True
+        if scheme not in ALLOWED_SCHEMES:
+            log("blocked navigation to %s" % uri[:200])
+            decision.ignore()
+            return True
+        if kind == "f5" and host == (gateway_host or "").lower() and F5_LOGOUT_RE.match(u.path):
+            log("blocked logout page %s" % u.path)       # would end the session we are capturing
+            decision.ignore()
+            return True
+        if dtype == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            return False      # let "create" handle it
+    elif dtype == WebKit2.PolicyDecisionType.RESPONSE:
+        if not decision.is_mime_type_supported():
+            decision.ignore()  # no downloads
+            return True
+    return False
+
+
+def on_create(v, action):
+    # target=_blank / window.open: open as a related view in a child window so
+    # window.opener works; it shares the same context/cookies.
+    child = WebKit2.WebView(related_view=v, settings=settings)
+    connect_view(child)
+    w = Gtk.Window(title=win.get_title(), transient_for=win)
+    w.set_default_size(700, 600)
+    w.add(child)
+    child.connect("ready-to-show", lambda c: w.show_all())
+    child.connect("close", lambda c: w.destroy())
+    return child
+
+
+def cert_der(cert):
+    return bytes(cert.props.certificate)          # GLib.ByteArray -> bytes in PyGObject
+
+
+def on_tls(v, failing_uri, cert, errors):
+    host = urlsplit(failing_uri).hostname
+    der = cert_der(cert)
+    fp = hashlib.sha256(der).hexdigest()
+    log("TLS error %s for %s sha256=%s" % (int(errors), host, fp))
+    if pin and host == gateway_host and fp == pin:
+        gateway_der[0] = der
+        ctx.allow_tls_certificate_for_host(cert, host)
+        v.load_uri(failing_uri)
+        return True
+    # Report the certificate so the GUI can ask the user whether to trust it.
+    finish(EXIT_TLS, {"error": "tls", "host": host, "sha256": fp, "flags": int(errors), "cert": b64(der)})
+    return True
+
+
+def on_load_changed(v, event):
+    if event == WebKit2.LoadEvent.COMMITTED:
+        committed_any[0] = True
+        if urlsplit(v.get_uri() or "").hostname == gateway_host:
+            info = v.get_tls_info()
+            cert = info[1] if isinstance(info, tuple) and len(info) > 1 else None
+            if cert is not None:
+                gateway_der[0] = cert_der(cert)
+    if event in (WebKit2.LoadEvent.REDIRECTED, WebKit2.LoadEvent.COMMITTED,
+                 WebKit2.LoadEvent.FINISHED):
+        check_cookies()
+    if event == WebKit2.LoadEvent.FINISHED and not exchanging[0]:
+        win.set_title("%s - %s" % (cfg.get("title") or "Lintun - Sign in",
+                                   urlsplit(v.get_uri() or "").hostname or ""))
+
+
+def on_terminated(w, reason):
+    log("web process terminated: %s" % reason.value_nick)
+    finish(EXIT_CRASH, {"error": "webprocess", "early": not committed_any[0],
+                        "reason": reason.value_nick})
+
+
+def on_load_failed(w, event, uri, err):
+    log("load failed %s: %s" % (uri[:200], err.message))
+    return False   # let WebKit show its error page
+
+
+def connect_view(v):
+    v.connect("decide-policy", on_decide_policy)
+    v.connect("create", on_create)
+    v.connect("load-changed", on_load_changed)
+    v.connect("load-failed-with-tls-errors", on_tls)
+    v.connect("notify::uri", on_uri)
+    v.connect("permission-request", lambda w, r: (r.deny(), True)[1])
+    v.connect("run-file-chooser", lambda w, r: (r.cancel(), True)[1])
+    v.connect("web-process-terminated", on_terminated)
+    v.connect("load-failed", on_load_failed)
+
+
+# ---- UI ---------------------------------------------------------------------
+win = Gtk.Window(title=cfg.get("title") or "Lintun - Sign in")
+win.set_default_size(900, 750)
+win.connect("delete-event", lambda *a: finish(EXIT_CLOSED))
+view = WebKit2.WebView(web_context=ctx, settings=settings)
+connect_view(view)
+cm.connect("changed", check_cookies)
+win.add(view)
+win.show_all()
+
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: finish(EXIT_CLOSED))
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: finish(EXIT_CLOSED))
+if timeout > 0:
+    GLib.timeout_add_seconds(timeout, lambda: finish(EXIT_TIMEOUT, {"error": "timeout"}))
+
+cm.get_cookies(origin, None, on_preclean, None)   # clean old gateway cookies, then load url
+Gtk.main()
+finish(EXIT_CLOSED)

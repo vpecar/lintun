@@ -1,4 +1,5 @@
-"""Profile storage: importing .ovpn files and the files they reference."""
+"""Profile storage: importing .ovpn files and the files they reference, and
+profiles of the other VPN types (settings in tunnel.json, see tunnelcfg)."""
 
 from __future__ import annotations
 
@@ -10,7 +11,8 @@ import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .paths import config_dir, profiles_dir
+from .paths import config_dir, profiles_dir, sso_data_dir
+from .tunnelcfg import CLIENT_CERT, CLIENT_KEY, PSK_FILE, TunnelConfig, has_ctl
 
 # Directives whose first argument is a file path that we copy on import.
 FILE_DIRECTIVES = {
@@ -26,11 +28,12 @@ INLINE_OPEN = re.compile(r"^\s*<([a-z0-9-]+)>\s*$", re.I)
 class Profile:
     id: str
     name: str
-    config: str                      # absolute path to the .ovpn file
+    config: str                      # absolute path to the .ovpn file (or tunnel.json)
     username: str = ""
     remember_username: bool = True
     apply_dns: bool = True
     extra: dict = field(default_factory=dict)
+    kind: str = "openvpn"            # openvpn | fortinet | f5 | fortinet-ipsec (see tunnelcfg)
 
     @property
     def config_path(self) -> Path:
@@ -42,6 +45,33 @@ class Profile:
 
     def exists(self) -> bool:
         return self.config_path.is_file()
+
+    @property
+    def is_openvpn(self) -> bool:
+        return self.kind == "openvpn"
+
+    @property
+    def psk_path(self) -> Path:
+        """Saved IPsec pre-shared key (FortiGate IPsec profiles only)."""
+        return self.directory / PSK_FILE
+
+    def has_saved_psk(self) -> bool:
+        return not self.is_openvpn and self.psk_path.is_file()
+
+    def saved_psk(self) -> str | None:
+        if self.is_openvpn:
+            return None
+        try:
+            fd = os.open(self.psk_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as f:
+                data = f.read(MAX_PSK + 1)
+        except OSError:
+            return None
+        try:
+            psk = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return psk if psk and len(data) <= MAX_PSK and not has_ctl(psk) else None
 
 
 def parse_directives(text: str):
@@ -134,8 +164,14 @@ class ProfileStore:
         except (OSError, ValueError):
             return
         known = set(Profile.__dataclass_fields__)
-        self.profiles = [Profile(**{k: v for k, v in p.items() if k in known})
-                         for p in data.get("profiles", []) if "id" in p and "config" in p]
+        self.profiles = []
+        for p in data.get("profiles", []):
+            if not isinstance(p, dict) or "id" not in p or "config" not in p:
+                continue
+            prof = Profile(**{k: v for k, v in p.items() if k in known})
+            if not isinstance(prof.kind, str) or not prof.kind:
+                prof.kind = "openvpn"      # profiles saved before 1.1 are all OpenVPN
+            self.profiles.append(prof)
         self.settings.update(data.get("settings", {}))
 
     def save(self):
@@ -212,6 +248,11 @@ class ProfileStore:
         managed = profiles_dir() / pid
         if prof.directory == managed and managed.is_dir():
             shutil.rmtree(managed, ignore_errors=True)
+        if not prof.is_openvpn and _ID_RE.match(pid):
+            # Sign-in window data (cookies of the identity provider).
+            shutil.rmtree(sso_data_dir(pid), ignore_errors=True)
+            cache = Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
+            shutil.rmtree(cache / "lintun" / "sso" / pid, ignore_errors=True)
 
     def rename(self, pid: str, name: str):
         prof = self.get(pid)
@@ -238,6 +279,118 @@ class ProfileStore:
         self.profiles.append(prof)
         self.save()
         return prof
+
+
+    # -- other VPN types ---------------------------------------------------
+    def create_tunnel(self, name: str, cfg: TunnelConfig, cert_path: str = "",
+                      key_path: str = "", psk: str | None = None) -> Profile:
+        """Create a FortiGate / F5 / IPsec profile: copies the client certificate and
+        key (if given) into the profile folder, writes tunnel.json (validated) and
+        the IPsec pre-shared key if it should be remembered."""
+        pid = secrets.token_hex(6)
+        dest_dir = profiles_dir() / pid
+        dest_dir.mkdir(mode=0o700)
+        dest = dest_dir / "tunnel.json"
+        try:
+            _store_client_files(dest_dir, cfg, cert_path, key_path)
+            cfg.save(dest)
+            if psk:
+                _write_psk(dest_dir / PSK_FILE, psk)
+        except Exception:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise
+        prof = Profile(id=pid, name=self.unique_name(name.strip() or cfg.host or "VPN"),
+                       config=str(dest), username=cfg.username, apply_dns=cfg.dns, kind=cfg.kind)
+        self.profiles.append(prof)
+        self.save()
+        return prof
+
+    def update_tunnel(self, pid: str, cfg: TunnelConfig, psk: str | None = None,
+                      forget_psk: bool = False, cert_path: str = "", key_path: str = "") -> Profile:
+        """Save changed settings of a FortiGate / F5 / IPsec profile. ``psk`` saves a
+        new pre-shared key, ``forget_psk`` deletes the saved one; new certificate /
+        key files replace the copies in the profile folder."""
+        prof = self.get(pid)
+        if not prof or prof.is_openvpn:
+            raise ValueError("No such VPN profile.")
+        if cfg.kind != prof.kind:
+            raise ValueError("The VPN type of a profile cannot be changed.")
+        _store_client_files(prof.directory, cfg, cert_path, key_path)
+        cfg.save(prof.config_path)
+        if forget_psk:
+            try:
+                os.unlink(prof.psk_path)
+            except FileNotFoundError:
+                pass
+        elif psk:
+            _write_psk(prof.psk_path, psk)
+        prof.apply_dns = cfg.dns
+        self.save()
+        return prof
+
+
+MAX_PSK = 1024
+MAX_PEM = 256 * 1024
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+
+
+def _copy_pem(src: str, dest: Path, what: str):
+    """Copy a PEM certificate or key into the profile folder (0600)."""
+    p = Path(src).expanduser()
+    try:
+        if not p.is_file():
+            raise ValueError(f"The {what} file was not found.")
+        if p.stat().st_size > MAX_PEM:
+            raise ValueError(f"The {what} file is too large.")
+        data = p.read_bytes()
+    except OSError as e:
+        raise ValueError(f"Cannot read the {what} file: {e.strerror or e}") from None
+    if b"-----BEGIN" not in data:
+        raise ValueError(f"The {what} file is not a PEM file (-----BEGIN …). "
+                         "Convert .p12/.der files to PEM first.")
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, dest)
+
+
+def _store_client_files(directory: Path, cfg: TunnelConfig, cert_path: str, key_path: str):
+    if bool(cert_path) != bool(key_path) and not (cfg.client_cert and cfg.client_key):
+        raise ValueError("A client certificate and its private key go together: choose both.")
+    if cert_path:
+        _copy_pem(cert_path, directory / CLIENT_CERT, "certificate")
+        cfg.client_cert = CLIENT_CERT
+    if key_path:
+        _copy_pem(key_path, directory / CLIENT_KEY, "private key")
+        cfg.client_key = CLIENT_KEY
+    if cfg.auth != "cert" and not cert_path and not key_path:
+        # Switched away from certificate sign-in: drop the copies.
+        for name in (CLIENT_CERT, CLIENT_KEY):
+            try:
+                os.unlink(directory / name)
+            except FileNotFoundError:
+                pass
+        cfg.client_cert = cfg.client_key = ""
+
+
+def _write_psk(path: Path, psk: str):
+    """The pre-shared key only, no newline, 0600."""
+    if not psk or len(psk.encode()) > MAX_PSK or has_ctl(psk):
+        raise ValueError("The pre-shared key must not be empty or contain control characters.")
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(psk)
+    os.replace(tmp, path)
 
 
 # -- creating a profile by hand -------------------------------------------------

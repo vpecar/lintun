@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Fake charon-cmd (strongSwan 5.9.13) for tests: no network, no root.
+
+Logs like the filelog "stderr" logger of Lintun's charon-cmd.conf
+("%F %T NN[GRP] message"), asks "Preshared Key: " / "EAP password: " the way getpass()
+does without a tty (prompt on stderr without newline, answer from stdin). After the
+CHILD_SA is up it keeps running until SIGTERM/SIGINT, like the real one (also after
+the gateway deleted the SA).
+
+Environment knobs (all optional):
+  FAKE_CHARON_MODE  ok | badpsk | badpass | noanswer | drop | noproposal | rekey | gwrekey
+                    (rekey: an IKEv2 rekey or IKEv1 reauthentication after 0.3 s, then the
+                    gateway drops the renewed SA after 1.5 s; gwrekey: gateway-initiated
+                    IKEv2 rekey, then stays up)
+  FAKE_CHARON_PSK   accepted pre-shared key (default "psk-secret")
+  FAKE_CHARON_PASS  accepted password (default "secret")
+  FAKE_CHARON_TS    remote traffic selector(s) (default "0.0.0.0/0")
+  FAKE_ARGV_FILE    if set, argv and STRONGSWAN_CONF are written there as JSON
+"""
+import json, os, signal, sys, time
+
+E = os.environ.get
+args = sys.argv[1:]
+mode = E("FAKE_CHARON_MODE", "ok")
+
+
+def opt(name, default=None):
+    for i, a in enumerate(args):
+        if a == name and i + 1 < len(args):
+            return args[i + 1]
+    return default
+
+
+def log(msg, thread=7, grp="IKE"):
+    sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"{thread:02d}[{grp}] {msg}\n")
+    sys.stderr.flush()
+
+
+def getpass(prompt):
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    return sys.stdin.readline().rstrip("\n")
+
+
+if E("FAKE_ARGV_FILE"):
+    with open(E("FAKE_ARGV_FILE"), "w") as f:
+        json.dump({"argv": sys.argv, "env": dict(os.environ)}, f)
+
+GW, ME, VIP = "203.0.113.1", "192.168.1.5", "10.212.134.201"
+user = opt("--xauth-username") or opt("--eap-identity") or "user"
+ikev2 = opt("--profile", "").startswith("ikev2")
+log("Starting charon-cmd IKE client (strongSwan 5.9.13, Linux 6.8.0-51-generic, x86_64)", 0, "DMN")
+log("using '/usr/bin/true' to install DNS servers", 0, "CFG")
+got = []
+for s in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, lambda n, f: got.append(n))
+
+
+def die_initiate():
+    log("establishing connection 'cmd' failed", 0, "CFG")
+    sys.exit(1)
+
+
+if not opt("--identity"):                   # cmd_connection.c initiate()
+    log("unable to initiate, missing --identity option", 9, "CFG")
+    os.kill(os.getpid(), signal.SIGTERM)     # terminate(pid): the main loop then shuts down
+    log("SIGTERM received, shutting down", 0, "DMN")
+    sys.exit(0)
+if ikev2:
+    log(f"initiating IKE_SA cmd[1] to {GW}", 9)
+else:
+    log(f"initiating Aggressive Mode IKE_SA cmd[1] to {GW}", 9)
+log(f"generating {'IKE_SA_INIT' if ikev2 else 'AGGRESSIVE'} request 0 [ SA KE No ID V V V V V ]", 9, "ENC")
+log(f"sending packet: from {ME}[50000] to {GW}[4500] (396 bytes)", 9, "NET")
+if mode == "noproposal":
+    log("received NO_PROPOSAL_CHOSEN error notify", 10)
+    die_initiate()
+psk = getpass("Preshared Key: ")
+if not psk:
+    log(f"no shared key found for '{ME}'[{ME}] - '{GW}'[{GW}]", 10)
+    die_initiate()
+if psk != E("FAKE_CHARON_PSK", "psk-secret") or mode == "badpsk":
+    log("calculated HASH does not match HASH payload", 10)
+    log("received AUTHENTICATION_FAILED error notify", 10)
+    die_initiate()
+log(f"IKE_SA cmd[1] established between {ME}[{ME}]...{GW}[{GW}]" if ikev2 else
+    f"authentication of '{GW}' with pre-shared key successful", 10)
+if not ikev2:
+    log("XAuth message: Please enter your credentials", 11)
+pw = getpass("EAP password: ")
+if not pw:
+    log(f"no XAuth password found for '{user}' - '{GW}'", 11)
+    die_initiate()
+if pw != E("FAKE_CHARON_PASS", "secret") or mode == "badpass":
+    log(f"XAuth authentication of '{user}' (myself) failed", 11)
+    die_initiate()
+log(f"XAuth authentication of '{user}' (myself) successful", 11)
+if not ikev2:
+    log(f"IKE_SA cmd[1] established between {ME}[{user}]...{GW}[{GW}]", 11)
+log("installing DNS server 10.0.0.53 via resolvconf", 12)
+log(f"installing new virtual IP {VIP}", 12)
+ts = E("FAKE_CHARON_TS", "0.0.0.0/0")
+log(f"CHILD_SA cmd{{1}} established with SPIs c1234567_i 89abcdef_o and TS {VIP}/32 === {ts}", 12)
+print(f"{GW} up")                            # charon-cmd's plain stdout noise, harmless
+sys.stdout.flush()
+
+
+
+def wait(seconds):
+    deadline = time.time() + seconds
+    while not got and time.time() < deadline:
+        time.sleep(0.05)
+
+
+sa = 1
+if mode in ("rekey", "gwrekey"):
+    wait(0.3)
+    if not got and ikev2 and mode == "rekey":            # ike_rekey.c, then ike_delete.c
+        log("initiating IKE_SA rekeying", 15)
+        log(f"IKE_SA cmd[2] rekeyed between {ME}[{user}]...{GW}[{GW}]", 15)
+        log(f"deleting IKE_SA cmd[1] between {ME}[{user}]...{GW}[{GW}]", 15)
+        log("sending DELETE for IKE_SA cmd[1]", 15, "ENC")
+        log("IKE_SA deleted", 15)
+    elif not got and ikev2:                               # the gateway rekeys
+        log(f"IKE_SA cmd[2] rekeyed between {ME}[{user}]...{GW}[{GW}]", 15)
+        log("received DELETE for IKE_SA cmd[1]", 15)
+        log(f"deleting IKE_SA cmd[1] between {ME}[{user}]...{GW}[{GW}]", 15)
+        log("IKE_SA deleted", 15)
+    elif not got:                                         # IKEv1: rekey_time = reauth
+        log("reauthenticating IKE_SA cmd[1]", 15)
+        log(f"initiating Aggressive Mode IKE_SA cmd[2] to {GW}", 15)
+        log(f"XAuth authentication of '{user}' (myself) successful", 15)
+        log(f"IKE_SA cmd[2] established between {ME}[{user}]...{GW}[{GW}]", 15)
+        log(f"installing new virtual IP {VIP}", 15)
+        log(f"CHILD_SA cmd{{2}} established with SPIs c7654321_i 89abcdee_o and TS "
+            f"{VIP}/32 === {E('FAKE_CHARON_TS', '0.0.0.0/0')}", 15)
+        log(f"deleting IKE_SA cmd[1] between {ME}[{user}]...{GW}[{GW}]", 15)
+        log("sending DELETE for IKE_SA cmd[1]", 15)
+    sa = 2
+    wait(1.5 if mode == "rekey" else 3600)
+else:
+    wait(0.5 if mode == "drop" else 3600)
+if not got:                                  # the gateway deletes the SA; we keep running
+    log(f"received DELETE for IKE_SA cmd[{sa}]", 13)
+    log(f"deleting IKE_SA cmd[{sa}] between {ME}[{user}]...{GW}[{GW}]", 13)
+    if ikev2:
+        log("IKE_SA deleted", 13)
+    while not got:
+        time.sleep(0.05)
+log(f"{'SIGINT' if got[0] == signal.SIGINT else 'SIGTERM'} received, shutting down", 0, "DMN")
+log(f"deleting IKE_SA cmd[{sa}] between {ME}[{user}]...{GW}[{GW}]", 14)
+log(f"sending DELETE for IKE_SA cmd[{sa}]", 14)
+log("removing DNS server 10.0.0.53 via resolvconf", 14)
+sys.exit(0)

@@ -17,22 +17,39 @@ anything as root other than a *sanitised* OpenVPN client:
   built here from fixed paths under /run/lintun/<uid>/, which is
   root-owned, so the caller cannot redirect any root write via symlinks.
 
+It also supervises the other VPN kinds (FortiGate SSL VPN and F5 BIG-IP through
+openconnect, FortiGate SSL VPN through openfortivpn, FortiGate IPsec through
+charon-cmd): see the "tunnels" section below. There the command line is built
+entirely here from a validated tunnel.json; the caller only supplies secrets on
+stdin and never chooses programs, scripts, files, interface names or options.
+
 Usage (through pkexec):
     lintun-helper connect <profile-id> <config-path> --dns|--no-dns
+    lintun-helper tunnel <profile-id> <absolute path of tunnel.json>
     lintun-helper stop <profile-id>
     lintun-helper version
 """
 
 import base64
+import collections
+import fcntl
+import ipaddress
 import json
 import os
 import pwd
 import re
+import selectors
+import shlex
 import signal
+import socket
 import stat
+import struct
+import subprocess
 import sys
+import time
+import unicodedata
 
-VERSION = 1
+VERSION = 2
 # Our own root-owned directory; it also holds dns-resolved.sh.
 INSTALL_DIR = os.path.dirname(os.path.abspath(__file__))
 RUN_ROOT = "/run/lintun"
@@ -324,17 +341,41 @@ def _read_limited(path: str, limit: int) -> bytes:
 
 
 # ---------------------------------------------------------------- runtime
+def secure_dir(d: str, owner: int = 0) -> str:
+    """Create ``d`` if needed; it must be a real directory owned by root and not
+    writable by anybody else (so nobody can plant links in it). Its mode is set to
+    exactly 0755 whatever the umask: pkexec keeps the caller's umask, and with 077 the
+    GUI could not reach its socket, log or pid file in there."""
+    try:
+        os.mkdir(d, 0o755)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise HelperError(f"{d} has unsafe ownership or permissions") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+            raise HelperError(f"{d} has unsafe ownership or permissions")
+        if stat.S_IMODE(st.st_mode) != 0o755:
+            os.fchmod(fd, 0o755)
+    finally:
+        os.close(fd)
+    return d
+
+
+def own_log(fd: int, pw):
+    """A log in /run/lintun/<uid>: owned by root (the user must not be able to append
+    to it and fill /run), readable by the user's group (the GUI shows it)."""
+    os.fchown(fd, -1, pw.pw_gid)
+    os.fchmod(fd, 0o640)
+
+
 def run_dir(uid: int) -> str:
     """/run/lintun/<uid>: root-owned, not writable by the user."""
-    for d in (RUN_ROOT, f"{RUN_ROOT}/{uid}"):
-        try:
-            os.mkdir(d, 0o755)
-        except FileExistsError:
-            pass
-        st = os.lstat(d)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
-            raise HelperError(f"{d} has unsafe ownership or permissions")
-    return f"{RUN_ROOT}/{uid}"
+    secure_dir(RUN_ROOT)
+    return secure_dir(f"{RUN_ROOT}/{uid}")
 
 
 def find_openvpn() -> str:
@@ -384,17 +425,17 @@ def cmd_connect(pw, pid_id: str, config: str, dns_flag: str):
         raise HelperError("invalid arguments")
     d = run_dir(pw.pw_uid)
     sock, pidf, log = (f"{d}/{pid_id}.{ext}" for ext in ("sock", "pid", "log"))
-    if openvpn_pids_for(pidf):
+    if openvpn_pids_for(pidf) or supervisor_pid_for(pidf, pid_id):
         raise HelperError("this profile is already connected")
     for p in (sock, pidf, log):
         try:
             os.unlink(p)
         except FileNotFoundError:
             pass
-    # The log belongs to the user (readable by the GUI); the directory does not,
-    # so the user cannot swap it for a link.
+    # The log stays root's (the GUI may read it, not write it); the directory is root's
+    # too, so the user cannot swap it for a link.
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    os.fchown(fd, pw.pw_uid, pw.pw_gid)
+    own_log(fd, pw)
     logf = os.fdopen(fd, "w")
     try:
         data = read_as_user(pw, config)
@@ -435,10 +476,2001 @@ def cmd_connect(pw, pid_id: str, config: str, dns_flag: str):
 def cmd_stop(pw, pid_id: str):
     if not ID_RE.match(pid_id):
         raise HelperError("invalid arguments")
-    pid = openvpn_pids_for(f"{RUN_ROOT}/{pw.pw_uid}/{pid_id}.pid")
+    pidf = f"{RUN_ROOT}/{pw.pw_uid}/{pid_id}.pid"
+    pid = openvpn_pids_for(pidf) or supervisor_pid_for(pidf, pid_id)
     if not pid:
-        raise HelperError("no running OpenVPN for this profile")
+        # A supervisor that was killed outright may have left routes behind.
+        if remove_stale_routes(f"{RUN_ROOT}/{pw.pw_uid}", pid_id):
+            return
+        raise HelperError("no running VPN for this profile")
     os.kill(pid, signal.SIGTERM)
+
+
+# ================================================================ tunnels
+# "lintun-helper tunnel <id> <tunnel.json>": FortiGate SSL VPN / F5 BIG-IP through
+# openconnect, FortiGate SSL VPN through openfortivpn, FortiGate IPsec through charon-cmd.
+#
+# Unlike "connect", the helper does not exec the VPN program. It stays alive as its
+# supervisor (the direct child of pkexec) and
+#  * reads the secrets the GUI wrote to stdin (one JSON line; pkexec passes nothing else),
+#  * reads tunnel.json and the client certificate AS THE USER and validates them,
+#  * builds the whole command line and environment itself (fixed binaries, fixed scripts),
+#  * answers the program's prompts from the secrets or relays them to the GUI,
+#  * applies routes/DNS where the program does not (openfortivpn, charon-cmd),
+#  * serves /run/lintun/<uid>/<id>.sock (JSON lines) to the GUI, and cleans up on exit.
+# Every privileged side effect goes through a small function (secure_dir, run_cmd,
+# find_engine, aux_path, _become_user, base_env) so the logic can be tested unprivileged.
+
+TUNNEL_VERSION = 1              # tunnel.json "version"
+PROTO_VERSION = 1               # socket protocol, sent in "hello"
+MAX_TUNNEL_JSON = 64 * 1024
+MAX_CLIENT_FILE = 256 * 1024
+MAX_STDIN = 64 * 1024
+MAX_MSG = 64 * 1024             # one socket line, either direction
+MAX_PENDING = 8 << 20           # unsent bytes per client before it is dropped
+MAX_CLIENTS = 8
+MAX_SECRET = 8192
+MAX_LOG_LINE = 4000
+MAX_LOG_FILE = 16 << 20         # bytes written to <id>.log at most (it lives in RAM, /run)
+MAX_NETWORKS = 64
+HISTORY_LINES = 1000
+STOP_GRACE = 8.0                # seconds between the polite signal and SIGKILL
+PROMPT_SETTLE = 0.15            # an unterminated "...: " this old is a prompt
+LINGER = 10.0                   # wait this long for a GUI to fetch a final error
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+SYS_NET = "/sys/class/net"
+ROUTE_METRIC = "50"
+DNS_ROUTE_METRIC = "51"         # host routes to the VPN's DNS servers (added, never replaced)
+
+ENGINE_PATHS = {"openconnect": ("/usr/sbin/openconnect",),
+                "openfortivpn": ("/usr/bin/openfortivpn",),
+                "charon-cmd": ("/usr/sbin/charon-cmd",)}
+TOOL_PATHS = {"ip": ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"),
+              "resolvectl": ("/usr/bin/resolvectl",)}
+IF_PREFIX = {"openconnect": "tunlc", "openfortivpn": "tunlf"}
+KIND_ENGINES = {"fortinet": ("openconnect", "openfortivpn"), "f5": ("openconnect",),
+                "fortinet-ipsec": ("charon-cmd",)}
+AUTHS = ("password", "saml", "cert")
+TUNNEL_KEYS = {"version", "kind", "host", "port", "engine", "auth", "otp", "username", "realm",
+               "servercert", "trusted_cert", "client_cert", "client_key", "routing", "dns", "ipsec"}
+IPSEC_KEYS = {"profile", "identity", "remote_identity", "ike_proposal", "esp_proposal"}
+IPSEC_PROFILES = ("ikev1-xauth-psk-am", "ikev1-xauth-psk", "ikev2-eap")
+DEFAULT_IKE_PROPOSAL = "aes256-aes128-sha256-sha1-modp2048-modp1536-modp1024"
+# ESP (phase 2) defaults; tunnel.json "esp_proposal" overrides them.
+# IKEv1: Quick Mode sends a KE payload for exactly one DH group, and an initiator that
+# sent one requires the gateway's (strongSwan 5.9.13 quick_mode.c build_i/process_i), so
+# PFS cannot be optional there. FortiClient's IKEv1 default (and the FortiGate dial-up
+# template's) is PFS on with the phase 1 groups; charon promotes the group negotiated for
+# the IKE_SA, so listing the same groups as DEFAULT_IKE_PROPOSAL matches that setup.
+# A gateway with PFS off needs esp_proposal without a group, e.g. "aes256-aes128-sha256-sha1".
+DEFAULT_ESP_PROPOSALS_IKEV1 = ("aes256-aes128-sha256-sha1-modp2048-modp1536-modp1024",)
+# IKEv2: the first CHILD_SA has no KE at all; for rekeying, "none" makes PFS optional
+# (child_create.c: "ignoring KE exchange, agreed on a non-PFS proposal").
+DEFAULT_ESP_PROPOSALS_IKEV2 = ("aes256gcm16-aes128gcm16-modp2048-modp1536-modp1024-none",
+                               "aes256-aes128-sha256-sha384-sha512-sha1-modp2048-modp1536-"
+                               "modp1024-none")
+CLIENT_FILES = {"client_cert": "client-cert.pem", "client_key": "client-key.pem"}
+SECRET_KEYS = {"cookie", "password", "otp", "psk", "key_passphrase", "servercert", "resolve",
+               "connect_url"}
+
+HOST_RE = re.compile(r"(?!-)[A-Za-z0-9.-]{1,253}")
+PIN_RE = re.compile(r"pin-sha256:[A-Za-z0-9+/]{43}=")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+REALM_RE = re.compile(r"[A-Za-z0-9._~-]{0,64}")
+PROPOSAL_RE = re.compile(r"[a-z0-9_-]{1,200}")
+RESOLVE_RE = re.compile(r"([A-Za-z0-9.-]{1,253}):([0-9a-fA-F:.]{2,45})")
+COOKIE_CHARS = r"[\x21-\x3a\x3c-\x7e]"            # printable ASCII without ";" and space
+FORTI_COOKIE_RE = re.compile(rf"SVPNCOOKIE={COOKIE_CHARS}{{1,4000}}")
+F5_COOKIE_RE = re.compile(rf"MRHSession={COOKIE_CHARS}{{1,2000}}(; F5_ST={COOKIE_CHARS}{{1,1000}})?")
+IFNAME_RE = re.compile(r"tunl[cf][0-9]{2}")
+LINK_RE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
+DOMAIN_RE = re.compile(r"(?![-.])[A-Za-z0-9.-]{1,253}")
+
+
+class TunnelError(HelperError):
+    """A failure reported to the GUI as {"t":"error","code":...}."""
+
+    def __init__(self, message: str, code: str = "config"):
+        super().__init__(message)
+        self.code = code
+
+
+# ---------------------------------------------------------------- validation (same rules as the GUI)
+# Control, format (e.g. bidi overrides), line/paragraph separators, lone surrogates (they
+# cannot be encoded: in argv, a log line or a socket message they would raise), private
+# use and unassigned code points.
+BAD_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"))
+
+
+def _has_ctl(s: str) -> bool:
+    return any(unicodedata.category(c) in BAD_CATEGORIES for c in s)
+
+
+def wire(obj: dict) -> bytes:
+    """One socket message. Never raises on odd text (a lone surrogate becomes "?")."""
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8", "replace")
+
+
+def valid_host(h) -> bool:
+    if not isinstance(h, str) or "%" in h:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    return bool(HOST_RE.fullmatch(h)) and not h.startswith(".") and not h.endswith(".") \
+        and ".." not in h
+
+
+def _ident(v, what: str, required: bool = False) -> str:
+    """User names and IKE identities: plain text, no options."""
+    if not isinstance(v, str) or len(v) > 256 or _has_ctl(v) or v.startswith("-"):
+        raise TunnelError(f"The {what} is not valid.")
+    if required and not v:
+        raise TunnelError(f"The {what} is missing.")
+    return v
+
+
+def normalise_networks(items, ipv4_only: bool = False) -> list:
+    if not isinstance(items, list) or len(items) > MAX_NETWORKS:
+        raise TunnelError(f"Give at most {MAX_NETWORKS} networks.")
+    out = []
+    for item in items:
+        if not isinstance(item, str) or not 2 <= len(item) <= 64 or "%" in item or \
+                not re.fullmatch(r"[0-9A-Fa-f:./]+", item):
+            raise TunnelError(f"'{str(item)[:64]}' is not a network (e.g. 10.20.0.0/16).")
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            raise TunnelError(f"'{item}' is not a network (e.g. 10.20.0.0/16).") from None
+        if ipv4_only and net.version != 4:
+            raise TunnelError(f"IPsec connections only support IPv4 networks ('{item}').")
+        if str(net) not in out:
+            out.append(str(net))
+    return out
+
+
+def validate_tunnel(raw, files=None) -> dict:
+    """Check a parsed tunnel.json; return it complete and normalised.
+
+    ``files`` maps the client file names that exist in the profile directory to
+    their contents. Raises TunnelError with a user-readable message."""
+    if not isinstance(raw, dict):
+        raise TunnelError("The connection settings are not a JSON object.")
+    unknown = set(raw) - TUNNEL_KEYS
+    if unknown:
+        raise TunnelError("Unknown setting(s): " + ", ".join(sorted(map(str, unknown)))[:200])
+    if raw.get("version") != TUNNEL_VERSION or type(raw.get("version")) is not int:
+        raise TunnelError("Unsupported settings version.")
+    kind = raw.get("kind")
+    if kind not in KIND_ENGINES:
+        raise TunnelError("Unknown VPN type.")
+    ipsec_kind = kind == "fortinet-ipsec"
+    c = {"version": TUNNEL_VERSION, "kind": kind}
+    if not valid_host(raw.get("host")):
+        raise TunnelError("The server name is not valid.")
+    c["host"] = raw["host"]
+    port = raw.get("port", 500 if ipsec_kind else 443)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise TunnelError("The port must be a number from 1 to 65535.")
+    if ipsec_kind and port != 500:
+        raise TunnelError("FortiGate IPsec always uses port 500.")
+    c["port"] = port
+    engine = raw.get("engine", KIND_ENGINES[kind][0])
+    if engine not in KIND_ENGINES[kind]:
+        raise TunnelError("This VPN type cannot use that client program.")
+    c["engine"] = engine
+    auth = raw.get("auth", "password")
+    if auth not in (("password",) if ipsec_kind else AUTHS):
+        raise TunnelError("This sign-in method is not supported for this VPN type.")
+    c["auth"] = auth
+    for key, default in (("otp", False), ("dns", True)):
+        v = raw.get(key, default)
+        if type(v) is not bool:
+            raise TunnelError(f"'{key}' must be true or false.")
+        c[key] = v
+    c["username"] = _ident(raw.get("username", ""), "user name")
+    if (ipsec_kind or (engine == "openfortivpn" and auth == "password")) and not c["username"]:
+        raise TunnelError("The user name is missing.")
+    realm = raw.get("realm", "")
+    if not isinstance(realm, str) or not REALM_RE.fullmatch(realm) or (realm and kind != "fortinet"):
+        raise TunnelError("The realm is not valid.")
+    c["realm"] = realm
+    sc = raw.get("servercert", "")
+    if not isinstance(sc, str) or (sc and not PIN_RE.fullmatch(sc)):
+        raise TunnelError("The saved server certificate pin is not valid.")
+    c["servercert"] = sc
+    tc = raw.get("trusted_cert", "")
+    if not isinstance(tc, str) or (tc and not SHA256_RE.fullmatch(tc)):
+        raise TunnelError("The saved certificate fingerprint is not valid.")
+    c["trusted_cert"] = tc
+    for key, name in CLIENT_FILES.items():
+        v = raw.get(key, "")
+        if v not in ("", name):
+            raise TunnelError("The client certificate file name is not valid.")
+        if v and (files is None or name not in files):
+            raise TunnelError(f"The client certificate file {name} is missing.")
+        c[key] = v
+    if ipsec_kind and (c["client_cert"] or c["client_key"]):
+        raise TunnelError("Client certificates are not supported for FortiGate IPsec.")
+    if auth == "cert" and not c["client_cert"]:
+        raise TunnelError("Certificate sign-in needs a client certificate.")
+    if engine == "openfortivpn" and ":" in c["host"]:
+        raise TunnelError("openfortivpn cannot use an IPv6 address; use the server's name.")
+    routing = raw.get("routing", {"mode": "split", "networks": []})
+    if not isinstance(routing, dict) or set(routing) - {"mode", "networks"}:
+        raise TunnelError("The traffic settings are not valid.")
+    mode = routing.get("mode", "split")
+    if mode not in (("split", "full") if ipsec_kind else ("split", "server", "full")):
+        raise TunnelError("This traffic setting is not supported for this VPN type.")
+    nets = normalise_networks(routing.get("networks", []), ipv4_only=ipsec_kind)
+    if mode == "split":
+        if not nets:
+            raise TunnelError("Add at least one network to send through the VPN.")
+        for n in nets:
+            if ipaddress.ip_network(n).prefixlen == 0:
+                raise TunnelError(f"{n} is everything; choose \"Everything\" instead.")
+    c["routing"] = {"mode": mode, "networks": nets}
+    if ("ipsec" in raw) != ipsec_kind:
+        raise TunnelError("IPsec settings belong to FortiGate IPsec connections only.")
+    if ipsec_kind:
+        ip = raw["ipsec"]
+        if not isinstance(ip, dict) or set(ip) - IPSEC_KEYS:
+            raise TunnelError("The IPsec settings are not valid.")
+        prof = ip.get("profile", IPSEC_PROFILES[0])
+        if prof not in IPSEC_PROFILES:
+            raise TunnelError("Unknown IPsec mode.")
+        sec = {"profile": prof,
+               "identity": _ident(ip.get("identity", ""), "local ID"),
+               "remote_identity": _ident(ip.get("remote_identity", ""), "remote ID")}
+        for key in ("ike_proposal", "esp_proposal"):
+            v = ip.get(key, "")
+            if not isinstance(v, str) or (v and not PROPOSAL_RE.fullmatch(v)) or v.startswith("-"):
+                raise TunnelError("The IKE/ESP proposal is not valid.")
+            sec[key] = v
+        c["ipsec"] = sec
+    return c
+
+
+def validate_secrets(obj) -> dict:
+    """The stdin JSON: known keys only, short strings without control characters."""
+    if not isinstance(obj, dict):
+        raise TunnelError("Malformed sign-in data.")
+    unknown = set(obj) - SECRET_KEYS
+    if unknown:
+        raise TunnelError("Unknown sign-in data: " + ", ".join(sorted(map(str, unknown)))[:200])
+    for k, v in obj.items():
+        if not isinstance(v, str) or len(v) > MAX_SECRET or _has_ctl(v):
+            raise TunnelError(f"Malformed sign-in data ({k}).")
+    return dict(obj)
+
+
+def read_secrets(fd: int = 0, timeout: float = 10.0) -> dict:
+    """Read one JSON line from ``fd`` (the GUI closes stdin after it). EOF, an empty
+    line or a timeout mean "no secrets": prompts are then relayed to the GUI."""
+    buf, deadline = b"", time.monotonic() + timeout
+    import select as _select
+    while b"\n" not in buf:
+        left = deadline - time.monotonic()
+        try:
+            ready = left > 0 and _select.select([fd], [], [], left)[0]
+            if not ready:
+                break
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > MAX_STDIN + 1:
+            raise TunnelError("The sign-in data is too large.")
+    line = buf.split(b"\n", 1)[0].strip()
+    if not line:
+        return {}
+    if len(line) > MAX_STDIN:
+        raise TunnelError("The sign-in data is too large.")
+    try:
+        obj = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise TunnelError("Malformed sign-in data.") from None
+    return validate_secrets(obj)
+
+
+def engine_cookie(cfg: dict, secrets: dict) -> str:
+    """The session cookie in the exact form the engine reads from stdin."""
+    v = secrets.get("cookie", "")
+    if not v:
+        return ""
+    if cfg["kind"] == "f5":
+        if not F5_COOKIE_RE.fullmatch(v):
+            raise TunnelError("The F5 session cookie is not valid.", "cookie")
+        return v
+    if not v.startswith("SVPNCOOKIE="):
+        v = "SVPNCOOKIE=" + v
+    if not FORTI_COOKIE_RE.fullmatch(v):
+        raise TunnelError("The FortiGate session cookie is not valid.", "cookie")
+    return v
+
+
+def _url_host(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def connect_url(cfg: dict, secrets: dict) -> str:
+    """CONNECT_URL from openconnect --authenticate, accepted only for the configured host."""
+    url = secrets.get("connect_url", "")
+    if not url:
+        port = "" if cfg["port"] == 443 else f":{cfg['port']}"
+        return f"https://{_url_host(cfg['host'])}{port}/"
+    host = re.escape(_url_host(cfg["host"]))
+    m = re.fullmatch(rf"https://{host}(?::([0-9]{{1,5}}))?(/[\x21-\x7e]*)?", url, re.I)
+    if not m or (m.group(1) and not 1 <= int(m.group(1)) <= 65535) or len(url) > 2048:
+        raise TunnelError("The sign-in returned a connection address for a different server.")
+    return url if m.group(2) else url + "/"
+
+
+def resolve_arg(cfg: dict, secrets: dict) -> str:
+    v = secrets.get("resolve", "")
+    if not v:
+        return ""
+    m = RESOLVE_RE.fullmatch(v)
+    if not m or m.group(1).lower() != cfg["host"].lower():
+        raise TunnelError("Malformed sign-in data (resolve).")
+    try:
+        ipaddress.ip_address(m.group(2))
+    except ValueError:
+        raise TunnelError("Malformed sign-in data (resolve).") from None
+    return v
+
+
+def servercert_arg(cfg: dict, secrets: dict) -> str:
+    pin = secrets.get("servercert", "") or cfg["servercert"]
+    if pin and not PIN_RE.fullmatch(pin):
+        raise TunnelError("The server certificate pin is not valid.", "cert")
+    return pin
+
+
+def needs_ipv6(cfg: dict) -> bool:
+    return any(":" in n for n in cfg["routing"]["networks"])
+
+
+# ---------------------------------------------------------------- engine command lines
+def openconnect_argv(binary: str, cfg: dict, secrets: dict, dev: str, script: str,
+                     cert_paths=None) -> list:
+    args = [binary, f"--protocol={'f5' if cfg['kind'] == 'f5' else 'fortinet'}",
+            "--non-inter", "--cookie-on-stdin"]
+    pin = servercert_arg(cfg, secrets)
+    if pin:
+        args += ["--servercert", pin]
+    res = resolve_arg(cfg, secrets)
+    if res:
+        args += ["--resolve", res]
+    if cert_paths:
+        args += ["-c", cert_paths[0]] + (["-k", cert_paths[1]] if cert_paths[1] else [])
+    args += ["-i", dev, "--script", script]
+    if cfg["routing"]["mode"] == "split" and not needs_ipv6(cfg):
+        args.append("--disable-ipv6")
+    return args + ["--timestamp", "--", connect_url(cfg, secrets)]
+
+
+def openconnect_env(cfg: dict, pid_id: str) -> dict:
+    return {"LINTUN_MODE": cfg["routing"]["mode"],
+            "LINTUN_NETWORKS": " ".join(cfg["routing"]["networks"]),
+            "LINTUN_DNS": "1" if cfg["dns"] else "0",
+            "LINTUN_ID": pid_id}
+
+
+def openfortivpn_argv(binary: str, cfg: dict, dev: str, use_cookie: bool, cert_paths=None) -> list:
+    server = cfg["routing"]["mode"] == "server"
+    args = [binary, "-c", "", f"--set-routes={1 if server else 0}", "--set-dns=0",
+            "--pppd-no-peerdns", "--pppd-ipparam=openfortivpn", f"--pppd-ifname={dev}"]
+    if cfg["trusted_cert"]:
+        args.append(f"--trusted-cert={cfg['trusted_cert']}")
+    if cfg["realm"]:
+        args.append(f"--realm={cfg['realm']}")
+    if cert_paths:
+        args.append(f"--user-cert={cert_paths[0]}")
+        args.append(f"--user-key={cert_paths[1] or cert_paths[0]}")
+    if use_cookie:
+        args.append("--cookie-on-stdin")
+    elif cfg["username"]:
+        args.append(f"--username={cfg['username']}")
+    return args + ["--", f"{cfg['host']}:{cfg['port']}"]
+
+
+def charon_argv(binary: str, cfg: dict) -> list:
+    sec = cfg["ipsec"]
+    args = [binary, "--host", cfg["host"], "--profile", sec["profile"]]
+    ikev2 = sec["profile"] == "ikev2-eap"
+    if ikev2:
+        args += ["--identity", cfg["username"], "--eap-identity", cfg["username"]]
+    else:
+        # charon-cmd refuses to start without --identity ("unable to initiate, missing
+        # --identity option"). With "Local ID" left empty the user name is the IKE ID
+        # (sent as ID_FQDN, or USER_FQDN for user@domain), as FortiClient does.
+        args += ["--identity", ikev1_identity(cfg), "--xauth-username", cfg["username"]]
+    if sec["remote_identity"]:
+        args += ["--remote-identity", sec["remote_identity"]]
+    args += ["--ike-proposal", sec["ike_proposal"] or DEFAULT_IKE_PROPOSAL]
+    esp = (sec["esp_proposal"],) if sec["esp_proposal"] else \
+        DEFAULT_ESP_PROPOSALS_IKEV2 if ikev2 else DEFAULT_ESP_PROPOSALS_IKEV1
+    for p in esp:
+        args += ["--esp-proposal", p]
+    return args
+
+
+def ikev1_identity(cfg: dict) -> str:
+    return cfg["ipsec"]["identity"] or cfg["username"]
+
+
+# ---------------------------------------------------------------- output parsing
+OC_STAMP = re.compile(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ")
+CHARON_STAMP = re.compile(r"^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? )?\d\d\[[A-Z]{2,4}\] ")
+
+# (regex on the unterminated text, secret key or None = ask the GUI, echo)
+PROMPTS = {
+    "openconnect": (),
+    "openfortivpn": (
+        (re.compile(r"VPN account password: ?"), "password", False),
+        (re.compile(r"Two-factor authentication token: ?"), "otp", True),
+        (re.compile(r"Please .{0,90}: ?"), "otp", True),
+        (re.compile(r"Enter PEM pass phrase: ?"), "key_passphrase", False),
+    ),
+    "charon-cmd": (
+        (re.compile(r"Preshared Key: ?"), "psk", False),
+        (re.compile(r"EAP password: ?"), "password", False),
+        (re.compile(r"PIN: ?"), None, False),
+        (re.compile(r"Password: ?"), None, False),
+    ),
+}
+
+
+# Unterminated text that is a prompt only once it has been idle for PROMPT_SETTLE: the
+# FortiGate HTTP-401 OTP page gives openfortivpn its prompt ("Please enter your OTP code",
+# the page text from "Please" up to the next "<"), printed with no ": " at the end.
+OFV_LOG_PREFIX = re.compile(r"(?:DEBUG|INFO|WARN|ERROR): ")
+SETTLED_PROMPTS = {
+    "openfortivpn": ((re.compile(r"Please .{0,500}", re.S), "otp", True),),
+}
+
+
+def settled_prompt(engine: str, text: str):
+    """(secret key or None, echo) if idle unterminated ``text`` is a prompt, else None."""
+    known = match_prompt(engine, text)
+    if known:
+        return known
+    if not text.strip():
+        return None
+    if text.endswith(": "):
+        return None, False
+    if engine == "openfortivpn" and not OFV_LOG_PREFIX.match(text):
+        for rx, key, echo in SETTLED_PROMPTS[engine]:
+            if rx.fullmatch(text):
+                return key, echo
+        return None, False                      # some other prompt: ask the user
+    return None
+
+
+def strip_stamp(line: str) -> str:
+    return CHARON_STAMP.sub("", OC_STAMP.sub("", line), count=1)
+
+
+def match_prompt(engine: str, text: str):
+    """(secret key or None, echo) if ``text`` is one of the engine's known prompts."""
+    for rx, key, echo in PROMPTS.get(engine, ()):
+        if rx.fullmatch(text):
+            return key, echo
+    return None
+
+
+def prompt_prefix(engine: str, line: str) -> str:
+    """A known prompt glued to the front of a log line (getpass and a log thread raced)."""
+    for rx, _, _ in PROMPTS.get(engine, ()):
+        m = rx.match(line)
+        if m and m.end() < len(line) and line[m.end() - 1] == " ":
+            return line[:m.end()]
+    return ""
+
+
+def parse_ofv_addresses(line: str):
+    """'Got addresses: [ip], ns [a, b], ns_suffix [d]' -> (ip, [dns], [domains])."""
+    m = re.search(r"Got addresses: \[([0-9.]+)\], ns \[([0-9.]+), ([0-9.]+)\]"
+                  r"(?:, ns_suffix \[([^\]]*)\])?", line)
+    if not m:
+        return None
+    dns = [a for a in (m.group(2), m.group(3)) if valid_ip(a, 4) and a != "0.0.0.0"]
+    doms = [d for d in re.split(r"[;, ]+", m.group(4) or "") if valid_domain(d)]
+    return (m.group(1) if valid_ip(m.group(1), 4) else ""), dns, doms
+
+
+def valid_ip(s: str, version: int = 0) -> bool:
+    try:
+        a = ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    return "%" not in s and (not version or a.version == version)
+
+
+def valid_domain(s: str) -> bool:
+    return bool(DOMAIN_RE.fullmatch(s)) and ".." not in s
+
+
+def parse_route_get(text: str):
+    """'ip -o route get X' -> (gateway or '', device) of the current path to X."""
+    toks = text.split()
+    via = toks[toks.index("via") + 1] if "via" in toks[:-1] else ""
+    dev = toks[toks.index("dev") + 1] if "dev" in toks[:-1] else ""
+    if (via and not valid_ip(via)) or not LINK_RE.fullmatch(dev):
+        return None
+    return via, dev
+
+
+# ---------------------------------------------------------------- privileged actions
+def find_engine(engine: str) -> str:
+    for c in ENGINE_PATHS.get(engine, ()):
+        if _root_owned_exec(c):
+            return c
+    raise TunnelError(f"{engine} is not installed (or not owned by root).", "engine")
+
+
+def _helper_owner() -> int:
+    return os.stat(os.path.abspath(__file__)).st_uid
+
+
+def aux_ok(st, dst, owner: int) -> bool:
+    """May a root helper owned by ``owner`` use the file (lstat ``st``) in the directory
+    (stat ``dst``)? Installed (root-owned helper): the file must be root's and neither
+    may be group/other-writable. A source checkout or per-user install run with the
+    admin password (helper owned by the user): whoever can write the helper's directory
+    can already change the helper itself, so files and directories of that same user
+    may be group-writable (umask 002, the Debian/Ubuntu default with private groups);
+    other-writable is refused either way."""
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or dst.st_uid not in (owner, 0):
+        return False
+    bad = 0o022 if owner == 0 else 0o002
+    return not st.st_mode & bad and not dst.st_mode & (0o022 if dst.st_uid == 0 else bad)
+
+
+def aux_path(name: str) -> str:
+    """tunnel-script.sh / charon-cmd.conf next to the helper (or, in a source tree, in
+    its parent directory), owned like the helper (see aux_ok)."""
+    owner = _helper_owner()
+    for d in (INSTALL_DIR, os.path.dirname(INSTALL_DIR)):
+        p = os.path.join(d, name)
+        try:
+            st, dst = os.lstat(p), os.stat(d)
+        except OSError:
+            continue
+        if aux_ok(st, dst, owner):
+            return p
+    raise TunnelError(f"{name} is missing or has unsafe permissions; reinstall Lintun.", "engine")
+
+
+def base_env() -> dict:
+    """The only environment a VPN program gets (plus its own LINTUN_*/STRONGSWAN_CONF)."""
+    return {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8"}
+
+
+def run_cmd(args: list) -> tuple:
+    """Run ip/resolvectl (fixed absolute paths, fixed env) -> (exit code, output)."""
+    exe = next((c for c in TOOL_PATHS.get(args[0], ()) if _root_owned_exec(c)), None)
+    if not exe:
+        return 127, f"{args[0]} not found"
+    try:
+        r = subprocess.run([exe] + args[1:], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=15, env=base_env())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def _become_user(pw):
+    os.setgroups(os.getgrouplist(pw.pw_name, pw.pw_gid))
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    if os.getuid() != pw.pw_uid or os.geteuid() != pw.pw_uid:
+        raise OSError("could not drop privileges")
+
+
+def _read_nofollow(path: str, limit: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        if e.errno == 40:                                   # ELOOP
+            raise OSError(f"{os.path.basename(path)} is a symbolic link") from None
+        raise OSError(f"{os.path.basename(path)}: {e.strerror}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{os.path.basename(path)} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(f"{os.path.basename(path)} is too large")
+        chunks, total = [], 0
+        while total <= limit:
+            b = os.read(fd, limit + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+        if total > limit:
+            raise OSError(f"{os.path.basename(path)} is too large")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_tunnel_as_user(pw, path: str) -> tuple:
+    """tunnel.json and the client cert/key it names, read with the user's credentials."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:                                            # child
+        try:
+            os.close(r)
+            try:
+                _become_user(pw)
+                obj = json.loads(_read_nofollow(path, MAX_TUNNEL_JSON).decode("utf-8"))
+                files = {}
+                if isinstance(obj, dict):
+                    base = os.path.dirname(path)
+                    for key, name in CLIENT_FILES.items():
+                        if obj.get(key) == name:
+                            data = _read_nofollow(os.path.join(base, name), MAX_CLIENT_FILE)
+                            files[name] = base64.b64encode(data).decode()
+                res = {"config": obj, "files": files}
+            except (OSError, ValueError, RecursionError) as e:
+                res = {"error": str(e)[:300] if not isinstance(e, RecursionError)
+                       else "the settings file is nested too deeply"}
+            with os.fdopen(w, "w") as f:
+                json.dump(res, f)
+        finally:
+            os._exit(0)
+    os.close(w)
+    with os.fdopen(r) as f:
+        data = f.read(4 * (MAX_TUNNEL_JSON + 2 * MAX_CLIENT_FILE))
+    _, status = os.waitpid(pid, 0)
+    try:
+        res = json.loads(data) if status == 0 else None
+    except ValueError:
+        res = None
+    if not isinstance(res, dict):
+        raise TunnelError("Could not read the connection settings as the calling user.")
+    if "error" in res:
+        raise TunnelError("Cannot read the connection settings: " + str(res["error"])[:300])
+    return res["config"], {k: base64.b64decode(v) for k, v in res["files"].items()}
+
+
+def _proc_start(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def supervisor_pid_for(pid_path: str, pid_id: str) -> int | None:
+    """The live "lintun-helper tunnel <id>" process recorded in ``pid_path``."""
+    try:
+        with open(pid_path) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/comm") as f:
+            if f.read().strip() != "lintun-helper":
+                return None
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    return pid if b"tunnel" in argv and pid_id.encode() in argv and pid != os.getpid() else None
+
+
+ROUTE_DEL_RE = re.compile(r"(-6 )?route del [0-9A-Fa-f.:/]+( (via|dev|src|proto|metric) "
+                          r"[A-Za-z0-9_.:-]{1,45})*|-6 route del unreachable [0-9a-f:/]+ metric \d+")
+
+
+def remove_stale_routes(rdir: str, pid_id: str) -> bool:
+    """Undo routes recorded by a supervisor that died without cleaning up."""
+    path = f"{rdir}/{pid_id}.routes"
+    try:
+        cmds = json.loads(_read_nofollow(path, 1 << 20))
+        os.unlink(path)
+    except (OSError, ValueError):
+        return False
+    for args in cmds if isinstance(cmds, list) else ():
+        if isinstance(args, list) and all(isinstance(a, str) for a in args) and \
+                ROUTE_DEL_RE.fullmatch(" ".join(args[1:])) and args[:1] == ["ip"]:
+            run_cmd(args)
+    return True
+
+
+def ifalloc(prefix: str) -> str:
+    """Reserve the first free <prefix>00..99 (not an existing link, not reserved by a
+    live supervisor). Serialised by a lock in the root-owned run directory."""
+    secure_dir(RUN_ROOT)
+    resdir = secure_dir(f"{RUN_ROOT}/if")
+    lock = os.open(f"{RUN_ROOT}/ifalloc.lock",
+                   os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for n in range(100):
+            name = f"{prefix}{n:02d}"
+            if os.path.lexists(f"{SYS_NET}/{name}"):
+                continue
+            res = f"{resdir}/{name}"
+            try:
+                pid, start = _read_nofollow(res, 100).decode().split()
+                if _proc_start(int(pid)) == start:
+                    continue                                # reserved by a live supervisor
+            except (OSError, ValueError):
+                pass
+            tmp = f"{res}.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            os.write(fd, f"{os.getpid()} {_proc_start(os.getpid())}\n".encode())
+            os.close(fd)
+            os.rename(tmp, res)
+            return name
+    finally:
+        os.close(lock)
+    raise TunnelError("No free tunnel interface name (too many VPN connections).", "engine")
+
+
+def ifrelease(name: str):
+    res = f"{RUN_ROOT}/if/{name}"
+    try:
+        if _read_nofollow(res, 100).decode().split()[0] == str(os.getpid()):
+            os.unlink(res)
+    except (OSError, ValueError, IndexError):
+        pass
+
+
+def route_conflicts(networks: list) -> list:
+    """Networks that already have an exact route through another Lintun tunnel."""
+    bad = []
+    for net in networks:
+        fam = ["-6"] if ":" in net else []
+        rc, out = run_cmd(["ip"] + fam + ["-o", "route", "show", "exact", net])
+        for line in out.splitlines() if rc == 0 else ():
+            if re.search(r"\bdev tunl[cf]\d\d\b", line) or \
+                    (" proto static" in line and f" metric {ROUTE_METRIC}" in line):
+                bad.append(net)
+                break
+    return bad
+
+
+# ---------------------------------------------------------------- engines
+class Engine:
+    """What differs between openconnect, openfortivpn and charon-cmd."""
+    name = ""
+    stop_signal = signal.SIGTERM
+
+    def __init__(self, sup):
+        self.sup, self.cfg, self.secrets = sup, sup.cfg, sup.secrets
+        self.used = set()           # secrets already given to a prompt (each only once)
+        self.up = False
+
+    def prepare(self) -> tuple:     # -> (argv, extra env, initial stdin bytes, fds to pass)
+        raise NotImplementedError
+
+    def answer_for(self, key: str):
+        if key is None or key in self.used:
+            return None
+        self.used.add(key)
+        return self.secrets.get(key) or None
+
+    def on_line(self, line: str):
+        pass
+
+    def tick(self, now: float):
+        pass
+
+    def teardown(self):
+        pass
+
+    def exit_error(self, rc: int):
+        if not self.up:
+            return "engine", f"{self.name} stopped before the connection was up (exit code {rc})."
+        return "engine", f"The VPN connection ended ({self.name} exit code {rc})."
+
+    # helpers shared by the engines that need the supervisor to route
+    def _add_route(self, add: list, delete: list) -> bool:
+        rc, out = run_cmd(add)
+        if rc != 0:
+            self.sup.note(f"Could not add route ({' '.join(add[1:])}): {out[:200]}")
+            return False
+        self.sup.remember_route(delete)
+        return True
+
+    def _path_to(self, ip: str):
+        fam = ["-6"] if ":" in ip else []
+        rc, out = run_cmd(["ip"] + fam + ["-o", "route", "get", ip])
+        return parse_route_get(out) if rc == 0 else None
+
+    def _pin_gateway(self, gw: str):
+        """Keep the gateway itself on the normal path when a tunnel route covers it."""
+        path = self._path_to(gw)
+        if not path:
+            self.sup.note(f"Could not find the normal route to the gateway {gw}.")
+            return
+        fam, host = (["-6"], f"{gw}/128") if ":" in gw else ([], f"{gw}/32")
+        spec = (["via", path[0]] if path[0] else []) + ["dev", path[1], "proto", "static",
+                                                       "metric", ROUTE_METRIC]
+        self._add_route(["ip"] + fam + ["route", "replace", host] + spec,
+                        ["ip"] + fam + ["route", "del", host] + spec)
+
+    def _dns_host_routes(self, dev: str, servers: list, covered: list) -> list:
+        """Split mode: make the VPN's DNS servers reachable through the tunnel with /32
+        routes; return the servers that are. The server picks these addresses, so a route
+        is only added where it cannot hijack anything: never for loopback, link-local,
+        multicast or reserved addresses, the VPN gateway, or hosts on the local network
+        (e.g. the LAN router, often the system's own resolver), and only with
+        "ip route add" (an existing route is never replaced)."""
+        ok, gws = [], set(self.sup.gateway_ips())
+        for s in servers:
+            a = ipaddress.ip_address(s)
+            if any(a in c for c in covered):
+                ok.append(s)
+                continue
+            why = ""
+            if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or \
+                    a.is_reserved or (a.version == 4 and a.packed == b"\xff" * 4):
+                why = "a special address"
+            elif s in gws:
+                why = "the VPN gateway"
+            else:
+                path = self._path_to(s)
+                if path and path[1] == dev:
+                    ok.append(s)                # already through this tunnel
+                    continue
+                if not path:
+                    why = "without a known route"
+                elif not path[0]:
+                    why = "on the local network"
+            if why:
+                self.sup.note(f"VPN DNS server {s} is {why}; not used.")
+                continue
+            fam, host = (["-6"], f"{s}/128") if a.version == 6 else ([], f"{s}/32")
+            spec = ["dev", dev, "proto", "static", "metric", DNS_ROUTE_METRIC]
+            if self._add_route(["ip"] + fam + ["route", "add", host] + spec,
+                               ["ip"] + fam + ["route", "del", host] + spec):
+                ok.append(s)
+            else:
+                self.sup.note(f"VPN DNS server {s} is not used.")
+        return ok
+
+    def _apply_dns(self, dev: str, servers: list, domains: list, full: bool):
+        if not self.cfg["dns"] or not servers:
+            return
+        steps = [["resolvectl", "dns", dev] + servers]
+        if full:
+            steps += [["resolvectl", "domain", dev, "~."] + domains,
+                      ["resolvectl", "default-route", dev, "yes"]]
+        else:
+            if domains:
+                steps.append(["resolvectl", "domain", dev] + domains)
+            steps.append(["resolvectl", "default-route", dev, "no"])
+        self.sup.dns_dev = dev
+        for args in steps:
+            rc, out = run_cmd(args)
+            if rc != 0:
+                self.sup.note(f"DNS setup failed ({' '.join(args[1:3])}): {out[:200]}")
+                return
+        run_cmd(["resolvectl", "flush-caches"])
+        self.sup.note(f"DNS: {' '.join(servers)}" + (f" for {' '.join(domains)}" if domains else "")
+                      + (" (all names)" if full else ""))
+
+
+class OpenconnectEngine(Engine):
+    name = "openconnect"
+    stop_signal = signal.SIGINT                 # logs the session off, runs the disconnect script
+
+    MARKER = re.compile(r"lintun-tunnel-script: (configured|reconnected) dev=(\S*) ip=(\S*) ip6=(\S*)")
+    FATAL = (
+        (re.compile(r"Cookie was rejected by server; exiting\."), "cookie",
+         "The gateway rejected the sign-in session. Please sign in again."),
+        (re.compile(r"Cookie is no longer valid, ending session"), "cookie",
+         "The sign-in session has expired. Please sign in again."),
+        (re.compile(r"Failed to complete authentication"), "cookie",
+         "The sign-in session was not accepted. Please sign in again."),
+        (re.compile(r"Session terminated by server; exiting\."), "engine",
+         "The gateway ended the session."),
+        (re.compile(r"Reconnect failed"), "engine", "The connection was lost and could not be restored."),
+        (re.compile(r"Failed to open tun device|Failed to bind local tun device|Set up tun device failed"),
+         "engine", "Could not create the tunnel interface."),
+        (re.compile(r"Unrecoverable I/O error; exiting\."), "engine", "The connection to the gateway failed."),
+    )
+
+    def __init__(self, sup):
+        super().__init__(sup)
+        self.cert_host = ""
+        self.cert_pin = ""
+        self.ssl_failed = False
+        self.configured_at = None
+        self.exit_reason = ""
+
+    def prepare(self):
+        cookie = engine_cookie(self.cfg, self.secrets)
+        if not cookie:
+            raise TunnelError("Sign-in did not produce a session; please sign in again.", "cookie")
+        dev = self.sup.alloc_if("tunlc")
+        script = shlex.quote(aux_path("tunnel-script.sh"))   # openconnect runs it via sh -c
+        fds, paths = self.sup.client_memfds(skip_encrypted=True)
+        argv = openconnect_argv(find_engine("openconnect"), self.cfg, self.secrets, dev,
+                                script, paths)
+        return argv, openconnect_env(self.cfg, self.sup.id), (cookie + "\n").encode(), fds
+
+    def on_line(self, raw: str):
+        line = strip_stamp(raw)
+        sup = self.sup
+        m = self.MARKER.match(line)
+        if m and not sup.stopping:
+            dev, ip, ip6 = m.group(2), m.group(3), m.group(4)
+            if dev != sup.ifname:
+                return
+            self.up = True
+            sup.set_state("connected", f"Connected to {self.cfg['host']}",
+                          dev=dev, ip=ip if valid_ip(ip, 4) else sup.state["ip"],
+                          ip6=ip6.split("/")[0] if valid_ip(ip6.split("/")[0], 6) else "")
+            return
+        m = re.match(r"Connected to \[?([0-9A-Fa-f:.]+?)\]?:\d+$", line)
+        if m and valid_ip(m.group(1)):
+            sup.state["remote"] = m.group(1)
+            if sup.state["state"] == "starting":
+                sup.set_state("connecting", f"Connecting to {self.cfg['host']}…")
+            return
+        m = re.match(r"Got Legacy IP address (\S+)$", line)
+        if m and valid_ip(m.group(1), 4):
+            sup.state["ip"] = m.group(1)
+            return
+        if line.startswith("Configured as ") and self.configured_at is None:
+            self.configured_at = time.monotonic()
+            sup.set_state("connecting", "Setting up routes…")
+            return
+        if sup.state["state"] == "connected" and (
+                re.match(r"sleep \d+s, remaining timeout \d+s", line) or "Detected dead peer" in line
+                or "detected dead peer" in line):
+            sup.set_state("reconnecting", "Connection lost, reconnecting…")
+            return
+        if sup.state["state"] == "reconnecting" and (
+                line.startswith("Connected to HTTPS on ") or "DTLS tunnel connected" in line):
+            sup.set_state("connected", f"Connected to {self.cfg['host']}")
+            return
+        if re.match(r"Script '.*' (returned error -?\d+|exited abnormally)|Failed to spawn script", line):
+            if not sup.stopping:
+                sup.fail("routes", "The VPN connected, but its routes could not be set up.")
+                sup.begin_stop()
+            return
+        m = re.match(r'Certificate from VPN server "(.*)" failed verification\.', line)
+        if m:
+            self.cert_host = m.group(1)[:253]
+            return
+        m = re.match(r"\s*--servercert (pin-sha256:\S+)$", line) or \
+            re.search(r"specified via --servercert match server's certificate: (pin-sha256:\S+)", line)
+        if m and PIN_RE.fullmatch(m.group(1)):
+            self.cert_pin = m.group(1)
+        if "fingerprint(s) specified via --servercert match" in line or \
+                line.startswith("SSL connection failure: Error in the certificate"):
+            sup.cert_event(pin=self.cert_pin, host=self.cert_host or self.cfg["host"])
+            sup.fail("cert", "The gateway's certificate is not trusted.")
+            return
+        if line.startswith("Creating SSL connection failed"):
+            self.ssl_failed = True
+            return
+        for rx, code, msg in self.FATAL:
+            if rx.match(line):
+                sup.fail(code, msg)
+                return
+        m = re.match(r"(.+); exiting\.?$", line)
+        if m and not line.startswith(("User cancelled", "User detached", "Unknown error")):
+            self.exit_reason = m.group(1)[:200]    # used only if the process really ends
+
+    def tick(self, now: float):
+        # The wrapper's marker is the real "routes applied" signal; if it never comes
+        # (e.g. stderr of the script is lost) fall back to the link existing.
+        if self.configured_at and not self.up and now - self.configured_at > 5 and \
+                not self.sup.stopping and os.path.isdir(f"{SYS_NET}/{self.sup.ifname}"):
+            self.up = True
+            self.sup.set_state("connected", f"Connected to {self.cfg['host']}", dev=self.sup.ifname)
+
+    def exit_error(self, rc: int):
+        if rc == 2:
+            return "cookie", "The gateway rejected the sign-in session. Please sign in again."
+        if self.ssl_failed and not self.up:
+            if self.cfg["kind"] == "f5":
+                return "cookie", "The F5 session is no longer valid. Please sign in again."
+            return "engine", "Could not connect to the gateway."
+        if self.exit_reason and rc != 0:
+            return "engine", f"openconnect stopped: {self.exit_reason}"
+        return super().exit_error(rc)
+
+
+class OpenfortivpnEngine(Engine):
+    name = "openfortivpn"
+
+    FATAL = (
+        (re.compile(r"ERROR:\s+Could not authenticate to gateway\."), "auth",
+         "Sign-in failed. Please check the user name, password and client certificate."),
+        (re.compile(r"ERROR:\s+Could not authenticate to the gateway\. Please make sure tunnel mode"),
+         "auth", "The gateway refused the tunnel: tunnel mode may not be allowed for this account, "
+                 "or the realm is wrong."),
+        (re.compile(r"ERROR:\s+No (?:token|OTP) specified"), "auth", "No one-time code was entered."),
+        (re.compile(r"ERROR:\s+Timed out waiting for the ppp interface to be UP\."), "engine",
+         "The tunnel interface did not come up."),
+        (re.compile(r"ERROR:\s+pppd: (.+)"), "engine", "pppd: {}"),
+        (re.compile(r"ERROR:\s+(?:getaddrinfo|connect): (.+)"), "engine",
+         "Could not reach the gateway: {}"),
+        (re.compile(r"ERROR:\s+SSL_connect: (.+)"), "engine", "Secure connection to the gateway failed: {}"),
+        (re.compile(r"ERROR:\s+Could not start tunnel"), "engine", "Could not start the tunnel."),
+    )
+
+    def __init__(self, sup):
+        super().__init__(sup)
+        self.cookie = False
+        self.dns, self.domains, self.server_routes = [], [], 0
+
+    def prepare(self):
+        cookie = engine_cookie(self.cfg, self.secrets) if self.cfg["auth"] == "saml" else ""
+        if self.cfg["auth"] == "saml" and not cookie:
+            raise TunnelError("Single sign-on did not produce a session; please sign in again.", "cookie")
+        self.cookie = bool(cookie)
+        if len(cookie) + 1 > 4096:
+            raise TunnelError("The FortiGate session cookie is too long.", "cookie")
+        dev = self.sup.alloc_if("tunlf")
+        fds, paths = self.sup.client_memfds(skip_encrypted=False)
+        argv = openfortivpn_argv(find_engine("openfortivpn"), self.cfg, dev, self.cookie, paths)
+        return argv, {}, (cookie + "\n").encode() if cookie else b"", fds
+
+    def on_line(self, line: str):
+        sup = self.sup
+        if line.startswith("INFO:   Connected to gateway."):
+            sup.set_state("connecting", "Connected to the gateway, signing in…")
+        elif line.startswith("INFO:   Authenticated."):
+            sup.set_state("connecting", "Signed in, starting the tunnel…")
+        elif re.match(r"INFO:\s+Registering route ", line):
+            self.server_routes += 1
+        elif line.startswith("INFO:   Got addresses:"):
+            got = parse_ofv_addresses(line)
+            if got:
+                sup.state["ip"], self.dns, self.domains = got
+        elif re.match(r"INFO:\s+Interface (\S+) is UP\.", line):
+            dev = re.match(r"INFO:\s+Interface (\S+) is UP\.", line).group(1)
+            if dev != sup.ifname:
+                sup.note(f"openfortivpn reports interface {dev[:20]}, expected {sup.ifname}.")
+        elif line.startswith("INFO:   Tunnel is up and running.") and not sup.stopping:
+            self.up = True
+            sup.set_state("connecting", "Setting up routes…", dev=sup.ifname)
+            ok = self.apply_routes()
+            if ok and not sup.stopping:
+                sup.set_state("connected", f"Connected to {self.cfg['host']}")
+        elif re.match(r"ERROR:\s+--trusted-cert ([0-9a-f]{64})$", line):
+            sup.cert_event(sha256=re.match(r"ERROR:\s+--trusted-cert ([0-9a-f]{64})$", line).group(1),
+                           host=self.cfg["host"])
+            sup.fail("cert", "The gateway's certificate is not trusted.")
+        elif re.match(r"ERROR:\s+(VPN allocation request failed|Could not get VPN configuration)", line):
+            if self.cookie:
+                sup.fail("cookie", "The gateway rejected the sign-in session. Please sign in again.")
+            else:
+                sup.fail("engine", "The gateway did not give out a VPN session.")
+        else:
+            for rx, code, msg in self.FATAL:
+                m = rx.match(line)
+                if m:
+                    sup.fail(code, msg.format(*(g[:200] for g in m.groups())))
+                    break
+
+    def apply_routes(self) -> bool:
+        sup, dev, mode = self.sup, self.sup.ifname, self.cfg["routing"]["mode"]
+        if mode != "server":
+            nets = [n for n in self.cfg["routing"]["networks"] if ":" not in n]
+            skipped = [n for n in self.cfg["routing"]["networks"] if ":" in n]
+            if skipped and mode == "split":
+                sup.note("openfortivpn carries IPv4 only; not routed: " + " ".join(skipped))
+            if mode == "full":
+                nets = ["0.0.0.0/1", "128.0.0.0/1"]
+            for gw in sup.gateway_ips():
+                if any(ipaddress.ip_address(gw) in ipaddress.ip_network(n) for n in nets):
+                    self._pin_gateway(gw)
+            spec = ["dev", dev, "proto", "static", "metric", ROUTE_METRIC]
+            failed = [n for n in nets if not self._add_route(
+                ["ip", "route", "replace", n] + spec, ["ip", "route", "del", n] + spec)]
+            if mode == "full":
+                for n in ("::/1", "8000::/1"):      # no IPv6 around the IPv4-only tunnel
+                    args = ["-6", "route", "add", "unreachable", n, "metric", ROUTE_METRIC]
+                    if run_cmd(["ip"] + args)[0] == 0:
+                        sup.remember_route(["ip", "-6", "route", "del", "unreachable", n, "metric",
+                                            ROUTE_METRIC])
+            if failed:
+                sup.fail("routes", "The VPN connected, but its routes could not be set up.")
+                sup.begin_stop()
+                return False
+            sup.note("Routes through the VPN: " + " ".join(nets))
+        full = mode == "full" or (mode == "server" and not self.server_routes)
+        dns = self.dns
+        if not self.cfg["dns"] or not dns:
+            return True
+        if mode == "split":
+            if not self.domains:        # nothing would be asked of them: no routes either
+                sup.note("The VPN sent no DNS domains, so its DNS servers are not used.")
+                return True
+            # The DNS servers must be reachable through the tunnel.
+            dns = self._dns_host_routes(dev, dns, [ipaddress.ip_network(n) for n in nets])
+        self._apply_dns(dev, dns, self.domains, full)
+        return True
+
+    def teardown(self):
+        if self.sup.dns_dev:
+            run_cmd(["resolvectl", "revert", self.sup.dns_dev])
+
+    def exit_error(self, rc: int):
+        # openfortivpn's exit code is meaningless; only a stop we did not ask for counts.
+        if self.up:
+            return "engine", "The VPN connection was closed."
+        return "engine", "openfortivpn stopped before the connection was up."
+
+
+class CharonEngine(Engine):
+    name = "charon-cmd"
+
+    FAIL = (
+        (re.compile(r"XAuth authentication of '.*' \(myself\) failed"), "auth",
+         "Sign-in failed. Please check the user name and password (and one-time code)."),
+        (re.compile(r"received AUTHENTICATION_FAILED (?:error notify|notify error)"), "auth",
+         "The gateway rejected the sign-in (pre-shared key, user name or password)."),
+        (re.compile(r"calculated HASH does not match HASH payload|tried \d+ shared keys? for .* but MAC mismatched"),
+         "auth", "The pre-shared key is wrong."),
+        (re.compile(r"no shared key found for"), "auth", "No pre-shared key was given."),
+        (re.compile(r"no XAuth password found for|no EAP key found"), "auth", "No password was given."),
+        (re.compile(r"EAP method \S+ failed for peer|EAP-MS-CHAPv2 failed"), "auth",
+         "Sign-in failed. Please check the user name and password."),
+        (re.compile(r"no matching proposal found|received NO_PROPOSAL_CHOSEN"), "config",
+         "The gateway did not accept the encryption settings (IKE/ESP proposals)."),
+        (re.compile(r"establishing IKE_SA failed, peer not responding|giving up after \d+ retransmits"),
+         "engine", "The gateway does not answer (UDP ports 500/4500 blocked, or a wrong address?)."),
+        (re.compile(r"installing virtual IP \S+ failed"), "engine", "Could not install the VPN address."),
+        (re.compile(r"unable to initiate, missing --(\S+) option"), "config",
+         "charon-cmd needs more settings (missing --{})."),
+    )
+    # The tunnel is gone. Delete lines name the IKE_SA ("cmd[N]"): rekeying (IKEv2) and
+    # reauthentication (IKEv1, every ~10 h with charon-cmd's rekey_time) delete the *old*
+    # SA after its successor is up, and that must not end the connection.
+    DOWN = re.compile(r"(?:deleting|received DELETE for) IKE_SA \S+?\[(\d+)\]|(IKE_SA deleted)$|"
+                      r"DPD check timed out, enforcing DPD action|giving up after|"
+                      r"reauthenticating IKE_SA failed")
+    ESTABLISHED = re.compile(r"IKE_SA \S+?\[(\d+)\] (?:established|rekeyed) between ")
+
+    def __init__(self, sup):
+        super().__init__(sup)
+        self.vip = self.gw = ""
+        self.dns, self.remote_ts = [], []
+        self.ike_id = None          # unique id of the live IKE_SA
+        self.old_deleted = False    # the last named delete was of a replaced SA
+
+    def prepare(self):
+        conf = aux_path("charon-cmd.conf")
+        if self.cfg["ipsec"]["profile"] != "ikev2-eap" and not self.cfg["ipsec"]["identity"]:
+            self.sup.note(f"No local ID set; using the user name ({ikev1_identity(self.cfg)}) "
+                          "as the IKE identity.")
+        return charon_argv(find_engine("charon-cmd"), self.cfg), {"STRONGSWAN_CONF": conf}, b"", ()
+
+    def _is_down(self, line: str) -> bool:
+        m = self.DOWN.match(line)
+        if not m:
+            return False
+        if m.group(1):                          # names an IKE_SA
+            n = int(m.group(1))
+            self.old_deleted = self.ike_id is not None and n != self.ike_id
+            return not self.old_deleted
+        if m.group(2):                          # bare "IKE_SA deleted" follows a named line
+            old, self.old_deleted = self.old_deleted, False
+            return not old
+        return True
+
+    def answer_for(self, key):
+        if key == "password" and "password" not in self.used:
+            self.used.add("password")
+            pw = self.secrets.get("password", "")
+            # FortiGate "password+token" convention for XAuth/EAP (untested on a real gateway).
+            if pw and self.cfg["otp"]:
+                pw += self.secrets.get("otp", "")
+            return pw or None
+        return super().answer_for(key)
+
+    def on_line(self, raw: str):
+        line, sup = strip_stamp(raw), self.sup
+        m = re.match(r"initiating (?:\S+ Mode )?IKE_SA \S+ to ([0-9A-Fa-f:.]+)$", line)
+        if m and valid_ip(m.group(1)) and not self.up:     # (also logged by a reauth)
+            self.gw = m.group(1)
+            sup.state["remote"] = self.gw
+            sup.set_state("connecting", f"Connecting to {self.cfg['host']}…")
+            return
+        m = self.ESTABLISHED.match(line)
+        if m:
+            self.ike_id = int(m.group(1))       # the newest SA is the live one
+            if self.up:                         # rekeyed or reauthenticated: still connected
+                sup.note(f"The IPsec session was renewed (IKE_SA {self.ike_id}).")
+                return
+        m = re.match(r"IKE_SA \S+ established between \S+?\[.*?\]\.\.\.([0-9A-Fa-f:.]+)\[", line)
+        if m and valid_ip(m.group(1)):
+            self.gw = m.group(1)
+            sup.state["remote"] = self.gw
+            sup.set_state("connecting", "Signed in, setting up the tunnel…")
+            return
+        m = re.match(r"installing new virtual IP (\S+)$", line)
+        if m and valid_ip(m.group(1), 4):
+            self.vip = m.group(1)
+            return
+        m = re.match(r"installing DNS server (\S+) (?:via|to) ", line)
+        if m and valid_ip(m.group(1), 4) and m.group(1) not in self.dns:
+            self.dns.append(m.group(1))
+            return
+        m = re.match(r"(?:inbound )?CHILD_SA \S+ established with SPIs .* and TS (.+?) === (.+)$", line)
+        if m and not self.up and not sup.stopping:
+            if not self.vip:
+                sup.fail("engine", "The gateway did not assign a VPN address.")
+                sup.begin_stop()
+                return
+            self.remote_ts = []
+            for ts in m.group(2).split():
+                try:
+                    self.remote_ts.append(ipaddress.ip_network(ts.split("[")[0], strict=False))
+                except ValueError:
+                    pass
+            self.up = True
+            sup.set_state("connecting", "Setting up routes…", ip=self.vip)
+            if self.apply_routes() and not sup.stopping:
+                sup.set_state("connected", f"Connected to {self.cfg['host']}", ip=self.vip)
+            return
+        if self._is_down(line) and self.up and not sup.stopping:
+            sup.fail("engine", "The IPsec connection was closed by the gateway or timed out.")
+            sup.begin_stop()
+            return
+        for rx, code, msg in self.FAIL:
+            m = rx.match(line)
+            if m:
+                sup.fail(code, msg.format(*(g[:40] for g in m.groups())))
+                if not self.up:
+                    sup.begin_stop()
+                return
+
+    def apply_routes(self) -> bool:
+        sup, mode = self.sup, self.cfg["routing"]["mode"]
+        path = self._path_to(self.gw) if self.gw else None
+        if not path:
+            sup.fail("routes", "Could not find the network path to the gateway.")
+            sup.begin_stop()
+            return False
+        via, uplink = path
+        if mode == "full":
+            nets = ["0.0.0.0/1", "128.0.0.0/1"]
+            if not any(t.prefixlen == 0 for t in self.remote_ts):
+                sup.note("The gateway does not offer all traffic over IPsec; some sites may fail.")
+        else:
+            nets = []
+            for n in self.cfg["routing"]["networks"]:
+                net = ipaddress.ip_network(n)
+                if self.remote_ts and not any(t.version == 4 and net.subnet_of(t)
+                                              for t in self.remote_ts):
+                    sup.note(f"{n} is outside what the gateway offers; not routed.")
+                    continue
+                nets.append(n)
+            # No host routes for the gateway's DNS servers: IPsec DNS is not applied, so
+            # they would only pull other traffic to those addresses into the tunnel.
+        if any(ipaddress.ip_address(self.gw) in ipaddress.ip_network(n) for n in nets):
+            self._pin_gateway(self.gw)
+        spec = (["via", via] if via else []) + ["dev", uplink, "src", self.vip, "proto", "static",
+                                               "metric", ROUTE_METRIC]
+        failed = [n for n in nets if not self._add_route(
+            ["ip", "route", "replace", n] + spec, ["ip", "route", "del", n] + spec)]
+        if mode == "full":
+            for n in ("::/1", "8000::/1"):
+                args = ["-6", "route", "add", "unreachable", n, "metric", ROUTE_METRIC]
+                if run_cmd(["ip"] + args)[0] == 0:
+                    sup.remember_route(["ip", "-6", "route", "del", "unreachable", n, "metric",
+                                        ROUTE_METRIC])
+        if failed or not nets:
+            sup.fail("routes", "The VPN connected, but its routes could not be set up.")
+            sup.begin_stop()
+            return False
+        sup.note("Routes through the VPN: " + " ".join(nets))
+        if self.dns:
+            sup.note("VPN DNS servers (not applied for IPsec): " + " ".join(self.dns))
+        return True
+
+    def exit_error(self, rc: int):
+        if self.up:
+            return "engine", "The IPsec connection ended."
+        if rc == 66:
+            return "engine", "charon-cmd could not start (missing strongSwan plugins?)."
+        return "engine", f"The IPsec connection could not be set up (charon-cmd exit code {rc})."
+
+
+ENGINE_CLASSES = {"openconnect": OpenconnectEngine, "openfortivpn": OpenfortivpnEngine,
+                  "charon-cmd": CharonEngine}
+
+
+# ---------------------------------------------------------------- the supervisor
+class _Client:
+    def __init__(self, sock):
+        self.sock, self.inbuf, self.out = sock, bytearray(), bytearray()
+
+
+class Supervisor:
+    """Runs one VPN program and serves its state on <id>.sock.
+
+    Server -> client (JSON lines): hello, log history, state, sticky error/cert events,
+    pending prompts, end; then live log/state/bytes/prompt/error/cert events.
+    Client -> server: {"cmd":"stop"}, {"cmd":"answer","id","value"}, {"cmd":"cancel","id"}.
+    A client going away is not a stop: the VPN keeps running for the next one."""
+
+    def __init__(self, pw, pid_id: str, path: str, rdir: str, secrets: dict):
+        self.pw, self.id, self.path, self.dir, self.secrets = pw, pid_id, path, rdir, secrets
+        self.sock_path, self.pid_path, self.log_path, self.routes_path = (
+            f"{rdir}/{pid_id}.{e}" for e in ("sock", "pid", "log", "routes"))
+        self.history = collections.deque(maxlen=HISTORY_LINES)
+        self.state = {"state": "starting", "detail": "Starting…", "ip": "", "ip6": "", "dev": "",
+                      "remote": "", "since": None}
+        self.sticky, self.prompts, self.clients = [], {}, {}
+        self.prompt_no = 0
+        self.ever_attached = False
+        self.cfg = self.engine = self.proc = None
+        self.files = {}
+        self.kind = self.engine_name = ""
+        self.stopping = self.user_stop = self.error_sent = False
+        self.stop_deadline = self.exit_seen = None
+        self.out_fd = None
+        self.partial, self.partial_since = "", 0.0
+        self.routes, self.dns_dev, self.ifname = [], "", ""
+        self.bytes, self.next_bytes = None, 0.0
+        self.log_bytes = 0
+        self.sel = selectors.DefaultSelector()
+        self.wake_r = self.wake_w = None
+        self.listener = self.logf = None
+        self.memfds = []
+        # Secret values that must never appear in the log, longest first.
+        words = {v for k, v in secrets.items()
+                 if k in ("cookie", "password", "otp", "psk", "key_passphrase")}
+        words |= {p.partition("=")[2] for p in secrets.get("cookie", "").split("; ")}
+        self.scrub = sorted((w for w in words if len(w) >= 4), key=len, reverse=True)
+
+    # ---- output to the log and the clients
+    def _clean(self, line: str) -> str:
+        line = "".join(c if c == "\t" or unicodedata.category(c) not in BAD_CATEGORIES
+                       else "?" for c in line)[:MAX_LOG_LINE]
+        for s in self.scrub:                    # belt and braces: never log a secret
+            if s:
+                line = line.replace(s, "********")
+        return line
+
+    def emit(self, obj: dict):
+        data = wire(obj)
+        if len(data) > MAX_MSG:
+            return
+        for c in list(self.clients.values()):
+            self._send(c, data)
+
+    def log(self, line: str):
+        line = self._clean(line)
+        self.history.append(line)
+        if self.logf and self.log_bytes < MAX_LOG_FILE:
+            self.log_bytes += len(line) + 1
+            try:
+                self.logf.write(line + "\n" if self.log_bytes < MAX_LOG_FILE else
+                                "[helper] The log is full; later lines are not saved.\n")
+                self.logf.flush()
+            except OSError:
+                pass
+        self.emit({"t": "log", "line": line})
+
+    def note(self, msg: str):
+        self.log("[helper] " + msg)
+
+    def set_state(self, state: str, detail: str | None = None, **kw):
+        st = self.state
+        if state == "connected" and st["state"] not in ("connected", "reconnecting"):
+            st["since"] = time.time()
+        elif state not in ("connected", "reconnecting"):
+            st["since"] = None
+        st["state"] = state
+        if detail is not None:
+            st["detail"] = detail
+        st.update({k: v for k, v in kw.items() if k in st})
+        self.emit(self._state_msg())
+
+    def _state_msg(self) -> dict:
+        return {"t": "state", **self.state}
+
+    def fail(self, code: str, message: str):
+        """Report the first failure to the GUI; later ones only go to the log."""
+        self.note("Error: " + message)
+        if self.error_sent:
+            return
+        self.error_sent = True
+        ev = {"t": "error", "message": message, "code": code}
+        self.sticky.append(ev)
+        self.emit(ev)
+
+    def cert_event(self, sha256: str = "", pin: str = "", host: str = ""):
+        if any(e["t"] == "cert" for e in self.sticky):
+            return
+        ev = {"t": "cert", "sha256": sha256 if SHA256_RE.fullmatch(sha256 or "") else "",
+              "pin": pin if PIN_RE.fullmatch(pin or "") else "",
+              "host": host if valid_host(host) else self.cfg["host"]}
+        self.sticky.append(ev)
+        self.emit(ev)
+
+    # ---- files and socket
+    def setup(self):
+        for p in (self.sock_path, self.pid_path, self.log_path):
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+        fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                     os.O_CLOEXEC, 0o600)
+        own_log(fd, self.pw)
+        self.logf = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+        for line in self.history:              # anything reported before the log existed
+            self.logf.write(line + "\n")
+        fd = os.open(self.pid_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                     os.O_CLOEXEC, 0o644)
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        old = os.umask(0o177)
+        try:
+            self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.listener.bind(self.sock_path)
+        finally:
+            os.umask(old)
+        os.chown(self.sock_path, self.pw.pw_uid, self.pw.pw_gid)
+        os.chmod(self.sock_path, 0o600)
+        self.listener.listen(8)
+        self.listener.setblocking(False)
+        self.sel.register(self.listener, selectors.EVENT_READ, ("listen", None))
+        self.wake_r, self.wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.sel.register(self.wake_r, selectors.EVENT_READ, ("wake", None))
+        signal.set_wakeup_fd(self.wake_w)
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, self._on_signal)
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    def _on_signal(self, signum, frame):
+        self.stop_signal_seen = True
+
+    stop_signal_seen = False
+
+    def _accept(self):
+        try:
+            conn, _ = self.listener.accept()
+        except OSError:
+            return
+        try:
+            cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", cred)
+        except OSError:
+            uid = -1
+        if uid not in (self.pw.pw_uid, 0) or len(self.clients) >= MAX_CLIENTS:
+            conn.close()
+            return
+        conn.setblocking(False)
+        c = _Client(conn)
+        self.clients[conn.fileno()] = c
+        self.sel.register(conn, selectors.EVENT_READ, ("client", c))
+        self.ever_attached = True
+        replay = [{"t": "hello", "version": PROTO_VERSION, "kind": self.kind,
+                   "engine": self.engine_name, "pid": os.getpid()}]
+        replay += [{"t": "log", "line": l} for l in self.history]
+        replay.append(self._state_msg())
+        if self.bytes:
+            replay.append({"t": "bytes", "in": self.bytes[0], "out": self.bytes[1]})
+        replay += self.sticky + list(self.prompts.values()) + [{"t": "end"}]
+        for obj in replay:
+            data = wire(obj)
+            if len(data) <= MAX_MSG:
+                c.out += data
+        self._flush(c)
+
+    def _send(self, c, data: bytes):
+        c.out += data
+        self._flush(c)
+
+    def _flush(self, c):
+        if c.sock.fileno() not in self.clients:
+            return
+        try:
+            while c.out:
+                n = c.sock.send(c.out)
+                del c.out[:n]
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            self._drop(c)
+            return
+        if len(c.out) > MAX_PENDING:
+            self._drop(c)                       # never block on a client that does not read
+            return
+        self.sel.modify(c.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if c.out else 0),
+                        ("client", c))
+
+    def _drop(self, c):
+        fd = c.sock.fileno()
+        if fd in self.clients:
+            del self.clients[fd]
+            try:
+                self.sel.unregister(c.sock)
+            except (KeyError, ValueError):
+                pass
+        c.sock.close()
+
+    def _read_client(self, c):
+        try:
+            data = c.sock.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self._drop(c)
+            return
+        c.inbuf += data
+        while b"\n" in c.inbuf:
+            line, _, rest = bytes(c.inbuf).partition(b"\n")
+            c.inbuf = bytearray(rest)
+            self._command(line)
+        if len(c.inbuf) > MAX_MSG:
+            self._drop(c)
+
+    def _command(self, line: bytes):
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(msg, dict):
+            return
+        cmd = msg.get("cmd")
+        if cmd == "stop":
+            self.user_stop = True
+            self.begin_stop()
+        elif cmd == "cancel" and msg.get("id") in self.prompts:
+            self.user_stop = True
+            self.begin_stop()
+        elif cmd == "answer" and isinstance(msg.get("id"), str) and msg["id"] in self.prompts:
+            value = msg.get("value")
+            if not isinstance(value, str) or len(value) > MAX_SECRET or _has_ctl(value):
+                self.note("Ignored an invalid answer.")
+                return
+            ev = self.prompts.pop(msg["id"])
+            if len(value) >= 4:
+                self.scrub.append(value)
+                self.scrub.sort(key=len, reverse=True)
+            self.note(f"Answer sent for \"{ev['text']}\".")
+            self._write_engine((value + "\n").encode())
+
+    # ---- engine
+    def alloc_if(self, prefix: str) -> str:
+        self.ifname = ifalloc(prefix)
+        return self.ifname
+
+    def client_memfds(self, skip_encrypted: bool):
+        """The client cert/key (read as the user) in memory files the engine inherits."""
+        cert = self.files.get(CLIENT_FILES["client_cert"]) if self.cfg["auth"] == "cert" else None
+        if not cert:
+            return (), None
+        key = self.files.get(CLIENT_FILES["client_key"]) if self.cfg["client_key"] else None
+        if skip_encrypted and b"ENCRYPTED" in (key or cert):
+            self.note("The client key is password-protected; openconnect cannot unlock it "
+                      "without a prompt, so it is not presented for the tunnel.")
+            return (), None
+        paths = []
+        for data in (cert, key):
+            if data is None:
+                paths.append("")
+                continue
+            fd = os.memfd_create("lintun-client", 0)
+            os.write(fd, data)
+            os.lseek(fd, 0, os.SEEK_SET)
+            self.memfds.append(fd)
+            paths.append(f"/proc/self/fd/{fd}")
+        return tuple(self.memfds), tuple(paths)
+
+    def remember_route(self, delete_cmd: list):
+        self.routes.append(delete_cmd)
+        self._save_routes()
+
+    def _save_routes(self):
+        tmp = f"{self.routes_path}.tmp"
+        try:
+            if not self.routes:
+                os.unlink(self.routes_path)
+                return
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            os.write(fd, json.dumps(self.routes).encode())
+            os.close(fd)
+            os.rename(tmp, self.routes_path)
+        except OSError:
+            pass
+
+    def peer_ip(self) -> str:
+        """The gateway address the engine's TCP connection actually uses."""
+        if not self.proc:
+            return ""
+        inodes = set()
+        try:
+            for fd in os.listdir(f"/proc/{self.proc.pid}/fd"):
+                link = os.readlink(f"/proc/{self.proc.pid}/fd/{fd}")
+                if link.startswith("socket:["):
+                    inodes.add(link[8:-1])
+        except OSError:
+            return ""
+        for table, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+            try:
+                with open(table) as f:
+                    rows = f.read().splitlines()[1:]
+            except OSError:
+                continue
+            for row in rows:
+                cols = row.split()
+                if len(cols) > 9 and cols[9] in inodes and cols[3] == "01":   # ESTABLISHED
+                    addr, port = cols[2].split(":")
+                    if int(port, 16) != self.cfg["port"]:
+                        continue
+                    raw = bytes.fromhex(addr)
+                    raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+                    ip = ipaddress.ip_address(raw)
+                    if v6 and ip.ipv4_mapped:
+                        ip = ip.ipv4_mapped
+                    return str(ip)
+        return ""
+
+    def gateway_ips(self) -> list:
+        """The gateway's IPv4 address(es): the one in use, else what the name resolves to."""
+        ip = self.peer_ip()
+        if ip:
+            return [ip] if ":" not in ip else []
+        if valid_ip(self.cfg["host"]):
+            return [self.cfg["host"]] if ":" not in self.cfg["host"] else []
+        try:
+            infos = socket.getaddrinfo(self.cfg["host"], self.cfg["port"], socket.AF_INET,
+                                       socket.SOCK_STREAM)
+        except OSError:
+            return []
+        return list(dict.fromkeys(i[4][0] for i in infos))[:4]
+
+    def start_engine(self):
+        cls = ENGINE_CLASSES[self.cfg["engine"]]
+        self.engine = cls(self)
+        argv, extra, stdin_data, fds = self.engine.prepare()
+        env = base_env()
+        env.update(extra)
+        self.note("Starting " + " ".join(a if a else "''" for a in [os.path.basename(argv[0])]
+                                         + argv[1:]))
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, env=env, cwd="/",
+                                     start_new_session=True, pass_fds=fds, close_fds=True)
+        for fd in self.memfds:
+            os.close(fd)
+        self.memfds = []
+        self.out_fd = self.proc.stdout.fileno()
+        os.set_blocking(self.out_fd, False)
+        os.set_blocking(self.proc.stdin.fileno(), False)
+        self.sel.register(self.out_fd, selectors.EVENT_READ, ("engine", None))
+        if stdin_data:
+            self._write_engine(stdin_data)
+        self.set_state("connecting", f"Connecting to {self.cfg['host']}…")
+
+    def _write_engine(self, data: bytes):
+        if not self.proc or not self.proc.stdin:
+            return
+        try:
+            os.write(self.proc.stdin.fileno(), data)     # small: fits the pipe in one write
+        except OSError:
+            pass
+
+    def _read_engine(self):
+        try:
+            data = os.read(self.out_fd, 65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self.sel.unregister(self.out_fd)
+            self.out_fd = None
+            if self.partial:
+                self._line(self.partial)
+                self.partial = ""
+            return
+        text = self.partial + data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+        *lines, self.partial = text.split("\n")
+        for line in lines:
+            self._line(line)
+        if len(self.partial) > MAX_LOG_LINE:
+            self._line(self.partial)
+            self.partial = ""
+        if self.partial:
+            self.partial_since = time.monotonic()
+            if match_prompt(self.engine.name, self.partial):
+                self._prompt(self.partial)
+
+    def _line(self, line: str):
+        pre = prompt_prefix(self.engine.name, line)
+        if pre:                                  # "EAP password: 2026-... 07[IKE] ..."
+            self._prompt(pre)
+            line = line[len(pre):]
+        if not line.strip():
+            return
+        self.log(line)
+        try:
+            self.engine.on_line(line)
+        except (ValueError, IndexError) as e:   # parser hardening: never die on odd output
+            self.note(f"Could not interpret a line: {e}")
+
+    def _prompt(self, text: str, known=None):
+        if self.partial == text:
+            self.partial = ""
+        self.log(text.rstrip())
+        known = known or match_prompt(self.engine.name, text)
+        key, echo = known if known else (None, False)
+        value = self.engine.answer_for(key) if key else None
+        if value is not None:
+            self._write_engine((value + "\n").encode())
+            return
+        self.prompt_no += 1
+        ev = {"t": "prompt", "id": f"p{self.prompt_no}", "text": self._clean(text.strip())[:500],
+              "echo": echo}
+        self.prompts[ev["id"]] = ev
+        self.emit(ev)
+
+    def begin_stop(self):
+        if self.stopping:
+            return
+        self.stopping = True
+        self.set_state("disconnecting", "Disconnecting…")
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.kill(self.proc.pid, self.engine.stop_signal)
+            except OSError:
+                pass
+            self.stop_deadline = time.monotonic() + STOP_GRACE
+
+    def _kill_group(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def _poll_bytes(self, now: float):
+        if now < self.next_bytes or self.state["state"] != "connected" or not self.ifname:
+            return
+        self.next_bytes = now + 2.0
+        try:
+            vals = []
+            for k in ("rx_bytes", "tx_bytes"):
+                with open(f"{SYS_NET}/{self.ifname}/statistics/{k}") as f:
+                    vals.append(int(f.read().strip()))
+        except (OSError, ValueError):
+            return
+        if tuple(vals) != self.bytes:
+            self.bytes = tuple(vals)
+            self.emit({"t": "bytes", "in": vals[0], "out": vals[1]})
+
+    def loop(self):
+        while True:
+            for key, mask in self.sel.select(0.1):
+                tag, obj = key.data
+                if tag == "listen":
+                    self._accept()
+                elif tag == "client":
+                    if mask & selectors.EVENT_WRITE:
+                        self._flush(obj)
+                    if mask & selectors.EVENT_READ and obj.sock.fileno() in self.clients:
+                        self._read_client(obj)
+                elif tag == "wake":
+                    try:
+                        os.read(self.wake_r, 512)
+                    except OSError:
+                        pass
+                elif tag == "engine":
+                    self._read_engine()
+            now = time.monotonic()
+            if self.stop_signal_seen:
+                self.stop_signal_seen = False
+                self.user_stop = True
+                self.begin_stop()
+            if self.proc is None:
+                return
+            if self.partial and now - self.partial_since >= PROMPT_SETTLE:
+                known = settled_prompt(self.engine.name, self.partial)
+                if known:
+                    self._prompt(self.partial, known)
+            self.engine.tick(now)
+            self._poll_bytes(now)
+            if self.stop_deadline and now > self.stop_deadline and self.proc.poll() is None:
+                self.note(f"{self.engine.name} did not stop in time; killing it.")
+                self._kill_group()
+                self.stop_deadline = None
+            if self.proc.poll() is not None:
+                self.exit_seen = self.exit_seen or now
+                if self.out_fd is None or now - self.exit_seen > 1.0:
+                    return
+
+    def finish(self):
+        """Engine gone (or never started): clean up, report, let the GUI catch up."""
+        if self.proc:
+            while self.out_fd is not None:
+                self._read_engine()
+                if self.out_fd is not None and not select_readable(self.out_fd, 0.2):
+                    break
+            rc = self.proc.wait()
+            self._kill_group()                   # leftovers such as pppd or a script
+            self.note(f"{self.engine.name} exited (code {rc}).")
+            if not self.stopping and not self.error_sent:
+                self.fail(*self.engine.exit_error(rc))
+            try:
+                self.engine.teardown()
+            except Exception as e:               # cleanup must go on
+                self.note(f"Cleanup problem: {e}")
+        for args in reversed(self.routes):
+            run_cmd(args)
+        self.routes = []
+        self._save_routes()
+        if self.ifname:
+            ifrelease(self.ifname)
+        for fd in self.memfds:
+            os.close(fd)
+        self.prompts.clear()
+        errors = [e["message"] for e in self.sticky if e["t"] == "error"]
+        try:
+            self.set_state("exited", errors[0] if errors else "Disconnected", ip="", ip6="", dev="")
+            self._linger()
+        except Exception as e:                  # never leave the socket and pid file behind
+            self.note(f"Internal error while finishing: {e!r}"[:300])
+        finally:
+            for c in list(self.clients.values()):
+                try:
+                    self._drop(c)
+                except OSError:
+                    pass
+            for p in (self.sock_path, self.pid_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            if self.logf:
+                self.logf.close()
+
+    def _linger(self):
+        """Give a GUI that has not attached yet the chance to see what went wrong."""
+        quiet = self.ever_attached or (self.user_stop and not self.error_sent)
+        deadline = time.monotonic() + (2.0 if quiet else LINGER)
+        while time.monotonic() < deadline:
+            if self.ever_attached and not any(c.out for c in self.clients.values()):
+                break
+            for key, mask in self.sel.select(0.1):
+                tag, obj = key.data
+                if tag == "listen":
+                    self._accept()
+                elif tag == "client":
+                    if mask & selectors.EVENT_WRITE:
+                        self._flush(obj)
+                    if mask & selectors.EVENT_READ and obj.sock.fileno() in self.clients:
+                        self._read_client(obj)
+                elif tag == "wake":
+                    try:
+                        os.read(self.wake_r, 512)
+                    except OSError:
+                        pass
+
+    def run(self) -> int:
+        try:
+            self.setup()
+        except OSError as e:
+            say(f"lintun-helper: cannot set up the run directory: {e}")
+            return 1
+        _set_proc_name()
+        os.umask(0o077)
+        for fd in (0, 1, 2):                     # nothing must reach (or block on) the GUI's pipes
+            _devnull_on(fd)
+        try:
+            if self.stopping:                   # bad stdin data: already reported
+                raise _Skip()
+            raw, self.files = read_tunnel_as_user(self.pw, self.path)
+            self.cfg = validate_tunnel(raw, self.files)
+            self.kind, self.engine_name = self.cfg["kind"], self.cfg["engine"]
+            remove_stale_routes(self.dir, self.id)
+            if self.cfg["routing"]["mode"] == "split":
+                bad = route_conflicts(self.cfg["routing"]["networks"])
+                if bad:
+                    raise TunnelError(", ".join(bad) + (" is" if len(bad) == 1 else " are") +
+                                      " already routed through another Lintun VPN. Disconnect it "
+                                      "first, or change this connection's networks.", "routes")
+            if not self.stopping:
+                self.start_engine()
+        except _Skip:
+            pass
+        except TunnelError as e:
+            self.fail(e.code, str(e))
+        except HelperError as e:
+            self.fail("config", str(e))
+        except OSError as e:
+            self.fail("engine", f"Could not start the VPN program: {e}")
+        except Exception as e:                  # a bug must not leave routes behind
+            self.fail("engine", f"Internal error: {e!r}"[:300])
+        if self.proc:
+            try:
+                self.loop()
+            except Exception as e:
+                self.fail("engine", f"Internal error: {e!r}"[:300])
+                if self.proc.poll() is None:
+                    self.stopping = True
+                    os.kill(self.proc.pid, self.engine.stop_signal)
+                    try:
+                        self.proc.wait(STOP_GRACE)
+                    except subprocess.TimeoutExpired:
+                        self._kill_group()
+        self.finish()
+        return 0 if self.user_stop and not self.error_sent else 1
+
+
+class _Skip(Exception):
+    pass
+
+
+def select_readable(fd: int, timeout: float) -> bool:
+    import select as _select
+    try:
+        return bool(_select.select([fd], [], [], timeout)[0])
+    except OSError:
+        return False
+
+
+def _devnull_on(fd: int):
+    try:
+        n = os.open(os.devnull, os.O_RDWR)
+        if n != fd:
+            os.dup2(n, fd)
+            os.close(n)
+    except OSError:
+        pass
+
+
+def _set_proc_name():
+    """comm = lintun-helper even when started as "python3 lintun-helper" (stop relies on it)."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(15, b"lintun-helper", 0, 0, 0)   # PR_SET_NAME
+    except (OSError, AttributeError):
+        pass
+
+
+def say(msg: str):
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def cmd_tunnel(pw, pid_id: str, path: str) -> int:
+    if not ID_RE.fullmatch(pid_id) or not os.path.isabs(path) or os.path.normpath(path) != path \
+            or os.path.basename(path) != "tunnel.json" or len(path) > 4096 or _has_ctl(path):
+        raise HelperError("invalid arguments")
+    d = run_dir(pw.pw_uid)
+    # One supervisor per profile: an flock held for our whole lifetime.
+    lock = os.open(f"{d}/{pid_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise HelperError("this profile is already connected") from None
+    if openvpn_pids_for(f"{d}/{pid_id}.pid") or supervisor_pid_for(f"{d}/{pid_id}.pid", pid_id):
+        raise HelperError("this profile is already connected")
+    try:
+        secrets = read_secrets(0)
+        err = None
+    except TunnelError as e:
+        secrets, err = {}, e
+    sup = Supervisor(pw, pid_id, path, d, secrets)
+    if err:                                     # report through the socket like any other error
+        sup.stopping = True
+        sup.fail(err.code, str(err))
+    return sup.run()
 
 
 def main(argv: list) -> int:
@@ -457,6 +2489,8 @@ def main(argv: list) -> int:
     try:
         if len(argv) == 5 and argv[1] == "connect":
             cmd_connect(pw, argv[2], argv[3], argv[4])
+        elif len(argv) == 4 and argv[1] == "tunnel":
+            return cmd_tunnel(pw, argv[2], argv[3])
         elif len(argv) == 3 and argv[1] == "stop":
             cmd_stop(pw, argv[2])
         else:

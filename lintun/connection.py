@@ -911,3 +911,12 @@ def format_duration(seconds: float) -> str:
     h, rem = divmod(s, 3600)
     m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def make_connection(profile: Profile, parent=None):
+    """The right connection object for a profile: OpenVPN profiles use Connection,
+    FortiGate / F5 / IPsec profiles use tunnel.TunnelConnection (same interface)."""
+    if getattr(profile, "kind", "openvpn") == "openvpn":
+        return Connection(profile, parent)
+    from .tunnel import TunnelConnection     # imported lazily: tunnel imports this module
+    return TunnelConnection(profile, parent)

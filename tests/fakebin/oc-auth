@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Test stand-in for "openconnect --protocol=fortinet|f5 --authenticate": the same
+stderr prompts (no newline after a prompt) and stdout result lines as
+openconnect 9.12, without network.
+
+$FAKE_OC_MODE: plain (default) | 2fa (FortiToken "Code: ", F5 OTP form) |
+               cert (untrusted certificate prompt unless --servercert is given)
+$FAKE_OC_PASSWORD: the accepted password (default "good"); 2FA code is 123456
+$FAKE_OC_RESOLVE=none prints the unquoted "RESOLVE=" form without a newline.
+"""
+import signal, sys, os
+
+PIN = "pin-sha256:EMh/uvg71yjm3mA43QMGXUxBEs79g7eSG1VVztM6fLs="
+mode = os.environ.get("FAKE_OC_MODE", "plain")
+good = os.environ.get("FAKE_OC_PASSWORD", "good")
+signal.signal(signal.SIGTERM, lambda *a: (err("fgets (stdin): Inappropriate ioctl for device"), sys.exit(1)))
+
+args = sys.argv[1:]
+proto = next((a.split("=", 1)[1] for a in args if a.startswith("--protocol=")), "anyconnect")
+user = next((a.split("=", 1)[1] for a in args if a.startswith("--user=")), None)
+servercert = next((a.split("=", 1)[1] for a in args if a.startswith("--servercert=")), None)
+url = args[-1]
+if "--authenticate" not in args or not url.startswith("https://"):
+    print("fake oc-auth: unsupported arguments", args, file=sys.stderr)
+    sys.exit(2)
+hostport = url[8:].split("/", 1)[0]
+host = hostport.rsplit(":", 1)[0] if hostport.count(":") == 1 else hostport.strip("[]")
+
+def err(text, end="\n"):
+    sys.stderr.write(text + end)
+    sys.stderr.flush()
+
+def ask(prompt, hidden=False):
+    err(prompt, end="")
+    line = sys.stdin.readline()
+    if not line:
+        err("fgets (stdin): Inappropriate ioctl for device")
+        sys.exit(1)
+    if hidden:
+        err("")
+    return line.rstrip("\n")
+
+def fail_auth():
+    err("Failed to complete authentication")
+    sys.exit(1)
+
+err(f"GET {url}")
+err(f"Connected to {host}:443")
+err(f"SSL negotiation with {host}")
+if mode == "cert":
+    err("Server certificate verify failed: signer not found")
+    if servercert is None:
+        err("")
+        err(f'Certificate from VPN server "{host}" failed verification.')
+        err("Reason: signer not found")
+        err("To trust this server in future, perhaps add this to your command line:")
+        err(f"    --servercert {PIN}")
+        answer = ask("Enter 'yes' to accept, 'no' to abort; anything else to view: ")
+        if answer.lower() != "yes":
+            err("SSL connection failure: Error in the certificate.")
+            err(f"Failed to open HTTPS connection to {host}")
+            fail_auth()
+    elif servercert != PIN:
+        err(f"None of the 1 fingerprint(s) specified via --servercert match server's certificate: {PIN}")
+        err("SSL connection failure: Error in the certificate.")
+        err(f"Failed to open HTTPS connection to {host}")
+        fail_auth()
+err(f"Connected to HTTPS on {host} with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)")
+err("Got HTTP response: HTTP/1.1 302 Found")
+
+if proto == "fortinet":
+    err(f"GET https://{hostport}/remote/login?lang=en")
+    if user is None:
+        user = ask("Username: ")
+    while True:
+        pw = ask("Password: ", hidden=True)
+        err(f"POST https://{hostport}/remote/logincheck")
+        if pw == good:
+            break
+        err("Got HTTP response: HTTP/1.1 405 Method Not Allowed")
+        err("Unexpected 405 result from server")
+        err("Invalid credentials; try again.")
+    if mode == "2fa":
+        err("Please enter FortiToken code or push")
+        code = ask("Code: ", hidden=True)
+        err(f"POST https://{hostport}/remote/logincheck")
+        if code not in ("123456", ""):
+            err("Unexpected 405 result from server")
+            fail_auth()
+    cookie = "SVPNCOOKIE=AbC123%2Bxyz=="
+elif proto == "f5":
+    err(f"GET https://{hostport}/my.policy")
+    while True:
+        err("Secure Logon for Test")
+        u = user if user is not None else ask("username:")
+        pw = ask("password:", hidden=True)
+        err(f"POST https://{hostport}/my.policy")
+        if pw == good:
+            break
+    if mode == "2fa":
+        err("auth_form")
+        err("Enter your OTP")
+        code = ask("_F5_challenge:", hidden=True)
+        err(f"POST https://{hostport}/my.policy")
+        if code != "123456":
+            fail_auth()
+    err("Got HTTP response: HTTP/1.1 302 Found")
+    err(f"GET https://{hostport}/vdesk/webtop.eui")
+    cookie = "MRHSession=pre1; F5_ST=1z1z1z1700000000z604800"
+else:
+    err("fake oc-auth: protocol not supported")
+    sys.exit(1)
+
+print(f"COOKIE='{cookie}'")
+print(f"HOST='127.0.0.1'")
+print(f"CONNECT_URL='https://{hostport if not hostport.endswith(':443') else hostport[:-4]}/'")
+print(f"FINGERPRINT='{PIN}'")
+if os.environ.get("FAKE_OC_RESOLVE") == "none":
+    sys.stdout.write("RESOLVE=")
+else:
+    print(f"RESOLVE='{host}:127.0.0.1'")
+sys.stdout.flush()

@@ -170,3 +170,70 @@ def migrate_legacy_config() -> bool:
     os.chmod(tmp, 0o700)
     os.rename(tmp, new)
     return True
+
+
+# -- other VPN types (FortiGate, F5, FortiGate IPsec) ------------------------------
+INSTALLED_HELPER = "/usr/libexec/lintun/lintun-helper"
+
+
+def _find_tool(name: str, candidates: tuple) -> str | None:
+    for cand in candidates:
+        if os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which(name)
+    return os.path.abspath(found) if found else None
+
+
+def find_openconnect() -> str | None:
+    return _find_tool("openconnect", ("/usr/sbin/openconnect", "/usr/bin/openconnect",
+                                      "/usr/local/sbin/openconnect"))
+
+
+def find_openfortivpn() -> str | None:
+    return _find_tool("openfortivpn", ("/usr/bin/openfortivpn", "/usr/sbin/openfortivpn",
+                                       "/usr/local/bin/openfortivpn"))
+
+
+def find_charon_cmd() -> str | None:
+    return _find_tool("charon-cmd", ("/usr/sbin/charon-cmd", "/usr/bin/charon-cmd",
+                                     "/usr/local/sbin/charon-cmd"))
+
+
+def tool_for_engine(engine: str) -> str | None:
+    """The program a tunnel engine needs, or None if it is not installed."""
+    finder = {"openconnect": find_openconnect, "openfortivpn": find_openfortivpn,
+              "charon-cmd": find_charon_cmd}.get(engine)
+    return finder() if finder else None
+
+
+def _root_owned_file(path: str) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return st.st_uid == 0 and not st.st_mode & 0o022 and os.access(path, os.X_OK)
+
+
+def tunnel_helper() -> str | None:
+    """The lintun-helper used for non-OpenVPN tunnels ("lintun-helper tunnel ...").
+
+    The policy's helper runs without a password. Otherwise an installed, root-owned
+    copy or the copy in this source tree is used; pkexec then asks for the
+    administrator password through its generic action."""
+    if helper_installed():
+        return helper_path()
+    if _root_owned_file(INSTALLED_HELPER):
+        return INSTALLED_HELPER
+    own = Path(__file__).resolve().parent / "helper" / "lintun-helper"
+    return str(own) if os.access(own, os.X_OK) else None
+
+
+def sso_program() -> Path:
+    """The embedded single sign-on browser (GTK + WebKit, its own process)."""
+    return Path(__file__).resolve().parent / "sso" / "lintun-sso"
+
+
+def sso_data_dir(profile_id: str) -> Path:
+    """Where lintun-sso keeps a profile's sign-in cookies (IdP "remember me")."""
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return Path(base) / APP_ID / "sso" / profile_id

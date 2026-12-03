@@ -17,17 +17,20 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QGr
                                QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
-from . import APP_NAME, APP_TAGLINE, __version__, theme
+from . import APP_NAME, APP_TAGLINE, __version__, paths, theme, tunnelcfg
 from . import connection as cm
 from .connection import (CONNECTED, CONNECTING, DISCONNECTED, DISCONNECTING, RECONNECTING, STARTING,
                          Connection, format_bytes, format_duration)
-from .dialogs import CredentialsDialog, LicenseDialog, ProfileSettingsDialog, TextPromptDialog
+from .dialogs import (ESP_PROPOSAL_HINT, ESP_PROPOSAL_LABEL, IKE_PROPOSAL_HINT, IKE_PROPOSAL_LABEL,
+                      IPSEC_DNS_NOTE, PROPOSAL_PLACEHOLDER, TRAFFIC_HINT, TRAFFIC_OPTIONS, AuthFormDialog,
+                      CertTrustDialog, CredentialsDialog, LicenseDialog, ProfileSettingsDialog,
+                      TextPromptDialog, clean_proposal)
 from .paths import (find_dns_script, find_openvpn, find_pkexec, helper_installed,
                     helper_setup_script, profiles_dir)
 from .profiles import ProfileStore, build_config, config_has_directive, read_pem, referenced_files
 from .theme import T
-from .widgets import (Dot, ElideLabel, FileField, MessageDialog, ProfileRow, Segmented, StatTile, StatusOrb, SwitchRow,
-                      Toast, ask, button, card, restyle_button)
+from .widgets import (Dot, ElideLabel, FileField, MessageDialog, NetworksEdit, ProfileRow, Segmented, StatTile,
+                      StatusOrb, SwitchRow, Toast, ask, button, card, restyle_button)
 
 STATE_LABELS = {
     DISCONNECTED: "Disconnected",
@@ -54,12 +57,44 @@ _ROUTES = {PAGE_CONNECTIONS: (0, None)}
 _ROUTES.update({page: (top, n) for top, tabs in _TABS.items() for n, (page, _, _) in enumerate(tabs)})
 LICENSE_DIR = Path(__file__).resolve().parent / 'licenses'
 
+# VPN types offered on Configuration -> VPN (key, label on the Type selector).
+VPN_TYPES = (('openvpn', 'OpenVPN'), ('fortinet', 'FortiGate'), ('f5', 'F5 BIG-IP'),
+             ('fortinet-ipsec', 'FortiGate IPsec'))
+# Which rows of the manual form each non-OpenVPN type shows (see _sync_tunnel_form).
+_TUNNEL_ROWS = {
+    'fortinet': {'name', 'server', 'auth', 'username', 'otp', 'realm', 'cert', 'key', 'engine', 'traffic',
+                 'networks', 'dns'},
+    'f5': {'name', 'server', 'auth', 'username', 'cert', 'key', 'traffic', 'networks', 'dns'},
+    'fortinet-ipsec': {'name', 'server', 'ike', 'username', 'psk', 'localid', 'otp_ipsec', 'traffic',
+                       'networks', 'ikeprop', 'espprop', 'dnsnote'},
+}
+IPSEC_PROFILES = {'ikev1': 'ikev1-xauth-psk-am', 'ikev2': 'ikev2-eap'}
+
 CONTACT_EMAIL = 'vlad@minimax-converter.com'
 DONATE_PAYPAL = 'https://paypal.me/mtstech'
 DONATE_CRYPTO = (
     ('Bitcoin (BTC)', '1P7drxDQALyJDm8rCVSuhEXkiS5LnYFpRr'),
     ('Ethereum (ETH)', '0x21E4cC6BEf890000B1cD52e23F426382d5651B92'),
 )
+
+
+def kind_of(profile) -> str:
+    return getattr(profile, 'kind', None) or 'openvpn'
+
+
+def kind_label(kind: str) -> str:
+    return tunnelcfg.KIND_LABELS.get(kind, kind)
+
+
+def tunnel_config(data: dict):
+    """A validated tunnelcfg.TunnelConfig from its tunnel.json form (a dict);
+    ValueError with a readable message."""
+    return tunnelcfg.TunnelConfig.from_json(data)
+
+
+def _tool(finder: str) -> str | None:
+    """Path of a VPN program via paths.<finder>(), None if missing."""
+    return getattr(paths, finder)()
 
 
 def _page() -> QWidget:
@@ -243,7 +278,7 @@ class MainWindow(QWidget):
         t.setAlignment(Qt.AlignCenter)
         el.addWidget(t)
         s = QLabel('Import the .ovpn file you got from your VPN provider or company,\n'
-                   'or simply drop it onto this window.')
+                   'or simply drop it onto this window. For FortiGate or F5 BIG-IP, set it up manually.')
         s.setObjectName('muted')
         s.setAlignment(Qt.AlignCenter)
         el.addWidget(s)
@@ -297,6 +332,11 @@ class MainWindow(QWidget):
         self.prof_name.setObjectName('profname')
         self.prof_name.setAlignment(Qt.AlignCenter)
         dl.addWidget(self.prof_name)
+        self.prof_kind = QLabel()
+        self.prof_kind.setObjectName('muted')
+        self.prof_kind.setAlignment(Qt.AlignCenter)
+        self.prof_kind.hide()
+        dl.addWidget(self.prof_kind)
         self.state_text = QLabel()
         self.state_text.setObjectName('statetext')
         self.state_text.setAlignment(Qt.AlignCenter)
@@ -429,7 +469,7 @@ class MainWindow(QWidget):
         self.logview.setReadOnly(True)
         self.logview.setMaximumBlockCount(5000)
         self.logview.setLineWrapMode(QPlainTextEdit.NoWrap)
-        self.logview.setPlaceholderText('No log yet. Connect to see what OpenVPN is doing.')
+        self.logview.setPlaceholderText('No log yet. Connect to see what the VPN is doing.')
         cl.addWidget(self.logview, 1)
         lay.addWidget(c, 1)
         return pg
@@ -529,6 +569,20 @@ class MainWindow(QWidget):
     # ---------------------------------------------------------------- Add VPN
     def _build_add(self):
         pg, il = self._scroll_page()
+        # --- type of VPN: decides which cards and fields are shown
+        tc, tcl = card()
+        tcl.setContentsMargins(22, 14, 22, 14)
+        tr = QHBoxLayout()
+        tr.setSpacing(18)
+        tl = QLabel('Type of VPN')
+        tl.setObjectName('cardtitle')
+        self.f_type = Segmented(list(VPN_TYPES))
+        self.f_type.changed.connect(self._type_changed)
+        tr.addWidget(tl)
+        tr.addWidget(self.f_type, 1)
+        tcl.addLayout(tr)
+        il.addWidget(tc)
+
         row = QHBoxLayout()
         row.setSpacing(18)
 
@@ -568,19 +622,23 @@ class MainWindow(QWidget):
         cl.addWidget(paste)
         cl.addStretch(1)
         row.addWidget(c, 0)
+        self.import_card = c
 
         # --- manual
         c, cl = card('Set up manually')
-        c.setToolTip('No .ovpn file? Enter the server and choose your certificates.')
-        g = QGridLayout()
+        self.ovpn_form = QWidget()
+        g = QGridLayout(self.ovpn_form)
+        g.setContentsMargins(0, 0, 0, 0)
         g.setHorizontalSpacing(14)
         g.setVerticalSpacing(8)
         g.setColumnStretch(1, 1)
+        self._label_col = []            # first-column labels of both forms share one width
 
         def add(label, widget, hint=''):
             r = g.rowCount()
             lbl = QLabel(label)
             lbl.setObjectName('muted')
+            self._label_col.append(lbl)
             g.addWidget(lbl, r, 0)
             g.addWidget(widget, r, 1)
             if hint:
@@ -628,7 +686,13 @@ class MainWindow(QWidget):
         self.f_tls_mode.setEnabled(False)
         self.f_tls.changed.connect(lambda t: self.f_tls_mode.setEnabled(bool(t.strip())))
         add('TLS key type', self.f_tls_mode, 'Use what the server config says (tls-crypt or tls-auth)')
-        cl.addLayout(g)
+        cl.addWidget(self.ovpn_form)
+        self.tun_form = self._build_tunnel_form(field, pem)
+        self.tun_form.hide()
+        cl.addWidget(self.tun_form)
+        width = max(lbl.sizeHint().width() for lbl in self._label_col)
+        for lbl in self._label_col:
+            lbl.setMinimumWidth(width)
 
         self.f_err = QFrame()
         self.f_err.setObjectName('formerr')
@@ -646,7 +710,7 @@ class MainWindow(QWidget):
         clr = button('Clear', 'plain', 'eraser')
         clr.clicked.connect(self._clear_form)
         mk = button('Create profile', 'primary', 'check')
-        mk.clicked.connect(self.create_profile)
+        mk.clicked.connect(self._create_clicked)
         br.addWidget(clr)
         br.addWidget(mk)
         cl.addSpacing(4)
@@ -657,13 +721,283 @@ class MainWindow(QWidget):
         il.addStretch(1)
         return pg
 
+    def _build_tunnel_form(self, field, pem) -> QWidget:
+        """Fields for the FortiGate / F5 / IPsec types; rows are shown per type."""
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(8)
+        g.setColumnStretch(1, 1)
+        self._trows: dict[str, tuple] = {}       # row key -> widgets to show/hide
+
+        def add(key, label, widget, hint='', top=False):
+            r = g.rowCount()
+            lbl = QLabel(label)
+            lbl.setObjectName('muted')
+            self._label_col.append(lbl)
+            if top:                                   # next to a tall widget: line up with its first line
+                lbl.setContentsMargins(0, 8, 0, 0)
+                g.addWidget(lbl, r, 0, Qt.AlignTop)
+            else:
+                g.addWidget(lbl, r, 0)
+            g.addWidget(widget, r, 1)
+            if hint:
+                widget.setToolTip(hint)
+            self._trows[key] = (lbl, widget)
+            return lbl
+
+        def add_wide(key, widget):
+            g.addWidget(widget, g.rowCount(), 0, 1, 2)
+            self._trows[key] = (widget,)
+
+        self.n_name = field('e.g. Office')
+        add('name', 'Name', self.n_name)
+        srv = QWidget()
+        sl = QHBoxLayout(srv)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        self.n_server = field('vpn.example.com')
+        self.n_port = field('443')
+        self.n_port.setText('443')
+        self.n_port.setFixedWidth(84)
+        self.n_port.setValidator(QIntValidator(1, 65535, self.n_port))
+        self.n_port_label = QLabel('Port')
+        self.n_port_label.setObjectName('muted')
+        sl.addWidget(self.n_server, 1)
+        sl.addWidget(self.n_port_label)
+        sl.addWidget(self.n_port)
+        add('server', 'Server', srv, 'Host name or IP address of the VPN gateway')
+        self.n_auth = Segmented([('password', 'Password'), ('saml', 'Single sign-on (SAML)'),
+                                 ('cert', 'Certificate')])
+        self.n_auth.changed.connect(lambda _k: self._sync_tunnel_form())
+        add('auth', 'Sign-in', self.n_auth, 'How you sign in to this VPN')
+        self.n_ike = Segmented([('ikev1', 'IKEv1 (FortiClient default)'), ('ikev2', 'IKEv2')])
+        self.n_ike.changed.connect(lambda _k: self._sync_tunnel_form())
+        add('ike', 'IKE', self.n_ike, 'Use what the FortiGate dial-up tunnel is set to')
+        self.n_user = field('asked when connecting')
+        add('username', 'Username', self.n_user)
+        psk = QWidget()
+        pl = QHBoxLayout(psk)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(12)
+        self.n_psk = field('asked when connecting')
+        self.n_psk.setEchoMode(QLineEdit.Password)
+        self.n_psk_remember = SwitchRow('Remember')
+        self.n_psk_remember.setChecked(True)
+        self.n_psk_remember.toggled.connect(self._sync_tunnel_form)
+        pl.addWidget(self.n_psk, 1)
+        pl.addWidget(self.n_psk_remember)
+        add('psk', 'Pre-shared key', psk, 'The shared secret of the FortiGate dial-up tunnel; '
+                                          'kept in a private file when remembered')
+        self.n_localid = field('optional')
+        add('localid', 'Local ID', self.n_localid, 'The “peer ID” the FortiGate expects (empty: your user name)')
+        self.n_realm = field('optional')
+        add('realm', 'Realm', self.n_realm, 'Only if your FortiGate uses realms (the part after the '
+                                            'address in the web portal link)')
+        self.n_cert = FileField('Choose your client certificate', 'client.crt', pem)
+        add('cert', 'Client certificate', self.n_cert)
+        self.n_key = FileField('Choose your private key', 'client.key', pem)
+        add('key', 'Private key', self.n_key)
+        eng = QWidget()
+        el = QHBoxLayout(eng)
+        el.setContentsMargins(0, 0, 0, 0)
+        el.setSpacing(12)
+        self.n_engine = Segmented([('openconnect', 'openconnect'), ('openfortivpn', 'openfortivpn')])
+        self.n_engine.changed.connect(lambda _k: self._sync_tunnel_form())
+        adv = QLabel('Advanced: change only if the default does not work.')
+        adv.setObjectName('muted')
+        adv.setStyleSheet('font-size:11px;')
+        el.addWidget(self.n_engine, 0)
+        el.addWidget(adv, 1)
+        add('engine', 'Client program', eng, 'The program that makes the connection. openconnect is '
+                                             'recommended; openfortivpn is an alternative.')
+        self.n_otp = SwitchRow('Ask for a FortiToken code',
+                               'You are asked for the one-time code each time you connect.')
+        add_wide('otp', self.n_otp)
+        self.n_otp_ipsec = SwitchRow('Ask for a FortiToken code',
+                                     'The code is sent together with your password, as FortiGate expects. '
+                                     'Not yet tested with every FortiGate setup.')
+        add_wide('otp_ipsec', self.n_otp_ipsec)
+        self.n_traffic = Segmented(list(TRAFFIC_OPTIONS))
+        self.n_traffic.changed.connect(lambda _k: self._sync_tunnel_form())
+        add('traffic', 'Traffic', self.n_traffic, 'Which of your traffic goes through this VPN')
+        nets = QWidget()
+        nl = QVBoxLayout(nets)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.setSpacing(4)
+        self.n_networks = NetworksEdit()
+        self.n_networks.setToolTip('One per line or separated by commas, e.g. 10.20.0.0/16')
+        hint = QLabel(TRAFFIC_HINT)
+        hint.setObjectName('muted')
+        hint.setWordWrap(True)
+        nl.addWidget(self.n_networks)
+        nl.addWidget(hint)
+        add('networks', 'Networks', nets, top=True)
+        self.n_ike_proposal = field(PROPOSAL_PLACEHOLDER)
+        add('ikeprop', IKE_PROPOSAL_LABEL, self.n_ike_proposal, IKE_PROPOSAL_HINT)
+        self.n_esp_proposal = field(PROPOSAL_PLACEHOLDER)
+        add('espprop', ESP_PROPOSAL_LABEL, self.n_esp_proposal, ESP_PROPOSAL_HINT)
+        self.n_dns = SwitchRow('Use the VPN’s DNS servers',
+                               'Names in the VPN’s domains are looked up through the VPN.')
+        self.n_dns.setChecked(True)
+        add_wide('dns', self.n_dns)
+        note = QLabel(IPSEC_DNS_NOTE)
+        note.setObjectName('muted')
+        note.setWordWrap(True)
+        add_wide('dnsnote', note)
+        return w
+
+    def _type_changed(self, kind: str):
+        openvpn = kind == 'openvpn'
+        # Carry the name and server over, so switching type does not lose typing.
+        for tunnel_field, ovpn_field in ((self.n_name, self.f_name), (self.n_server, self.f_server)):
+            src, dst = (tunnel_field, ovpn_field) if openvpn else (ovpn_field, tunnel_field)
+            if src.text() and not dst.text():
+                dst.setText(src.text())
+        self.ovpn_form.setVisible(openvpn)
+        self.tun_form.setVisible(not openvpn)
+        self.import_card.setVisible(openvpn)       # importing files is for OpenVPN only
+        self._form_error('')
+        if not openvpn:
+            self._sync_tunnel_form()
+
+    def _sync_tunnel_form(self, *_):
+        """Show the rows that apply to the chosen type and options."""
+        kind = self.f_type.value()
+        if kind == 'openvpn':
+            return
+        rows = set(_TUNNEL_ROWS[kind])
+        auth = self.n_auth.value()
+        if kind == 'fortinet-ipsec':
+            if self.n_traffic.value() == 'server':        # IPsec: only these networks | everything
+                self.n_traffic.set_value('split')
+            if self.n_ike.value() != 'ikev1':
+                rows.discard('psk')
+            self.n_user.setPlaceholderText('required')
+        else:
+            if auth != 'cert':
+                rows -= {'cert', 'key'}
+            if auth == 'saml':
+                rows.discard('username')
+            # openconnect asks for a token code itself when the gateway wants one.
+            if kind == 'fortinet' and self.n_engine.value() != 'openfortivpn':
+                rows.discard('otp')
+            self.n_user.setPlaceholderText('optional, asked when connecting')
+        if self.n_traffic.value() != 'split':
+            rows.discard('networks')
+        self.n_traffic.set_option_visible('server', kind != 'fortinet-ipsec')
+        self.n_port.setVisible(kind != 'fortinet-ipsec')
+        self.n_port_label.setVisible(kind != 'fortinet-ipsec')
+        self.n_psk.setEnabled(self.n_psk_remember.isChecked())
+        self.n_psk.setPlaceholderText('' if self.n_psk_remember.isChecked() else 'asked when connecting')
+        for key, widgets in self._trows.items():
+            for wdg in widgets:
+                wdg.setVisible(key in rows)
+
+    def _create_clicked(self):
+        if self.f_type.value() == 'openvpn':
+            self.create_profile()
+        else:
+            self.create_tunnel_profile()
+
+    def tunnel_form_data(self) -> tuple[dict, str, str, str | None]:
+        """The manual form as (tunnel.json dict, cert path, key path, psk or None).
+        Raises ValueError with a message for the form's error bar."""
+        kind = self.f_type.value()
+        ipsec = kind == 'fortinet-ipsec'
+        if not self.n_name.text().strip():
+            raise ValueError('Give the profile a name, e.g. “Office”.')
+        host = self.n_server.text().strip()
+        if not host:
+            raise ValueError('Enter the server address, e.g. vpn.example.com.')
+        port = self.n_port.text().strip() or '443'
+        if not ipsec and not port.isdigit():
+            raise ValueError('The port must be a number (usually 443).')
+        mode = self.n_traffic.value()
+        text = self.n_networks.text()
+        try:
+            networks = tunnelcfg.parse_networks(text)
+        except ValueError:
+            if mode == 'split':
+                raise
+            networks = []                # not used in this mode
+        if mode == 'split' and not networks:
+            raise ValueError('Enter the networks that should use the VPN, e.g. 10.20.0.0/16, '
+                             'or choose another Traffic option.')
+        auth = 'password' if ipsec else self.n_auth.value()
+        cert = key = ''
+        if auth == 'cert':
+            cert, key = self.n_cert.path(), self.n_key.path()
+            if not cert or not key:
+                raise ValueError('Choose your client certificate and its private key, '
+                                 'or choose another sign-in method.')
+            for path, what in ((cert, 'client certificate'), (key, 'private key')):
+                read_pem(path, what)          # readable PEM? (raises ValueError)
+        user = self.n_user.text().strip() if auth != 'saml' else ''
+        if ipsec and not user:
+            raise ValueError('Enter your username for this IPsec VPN.')
+        engine = ('charon-cmd' if ipsec else
+                  self.n_engine.value() if kind == 'fortinet' else 'openconnect')
+        data = {
+            'version': 1, 'kind': kind, 'host': host, 'port': 500 if ipsec else int(port),
+            'engine': engine, 'auth': auth,
+            'otp': (self.n_otp_ipsec.isChecked() if ipsec else
+                    self.n_otp.isChecked() and engine == 'openfortivpn'),
+            'username': user, 'realm': self.n_realm.text().strip() if kind == 'fortinet' else '',
+            'servercert': '', 'trusted_cert': '',
+            'client_cert': 'client-cert.pem' if cert else '', 'client_key': 'client-key.pem' if key else '',
+            'routing': {'mode': mode, 'networks': networks},
+            'dns': self.n_dns.isChecked() and not ipsec,
+        }
+        psk = None
+        if ipsec:
+            ike = self.n_ike.value()
+            data['ipsec'] = {'profile': IPSEC_PROFILES[ike], 'identity': self.n_localid.text().strip(),
+                             'remote_identity': '',
+                             'ike_proposal': clean_proposal(self.n_ike_proposal.text(), 'IKE proposal'),
+                             'esp_proposal': clean_proposal(self.n_esp_proposal.text(), 'ESP proposal')}
+            if ike == 'ikev1' and self.n_psk_remember.isChecked() and self.n_psk.text():
+                psk = self.n_psk.text()
+        return data, cert, key, psk
+
+    def create_tunnel_profile(self):
+        try:
+            data, cert, key, psk = self.tunnel_form_data()
+            cfg = tunnel_config(data)
+            prof = self.store.create_tunnel(self.n_name.text().strip(), cfg, cert_path=cert, key_path=key,
+                                            psk=psk)
+        except (OSError, ValueError) as e:
+            self._form_error(str(e))
+            return
+        self._clear_form()
+        self._ensure_connection(prof.id)
+        self._refresh_list()
+        self._check_environment()
+        self._show_profile(prof.id)
+        self.toast.show_text(f'Created “{prof.name}”', 'ok')
+
     def _form_error(self, text: str):
         self.f_err_text.setText(text)
         self.f_err.setVisible(bool(text))
 
     def _clear_form(self):
-        for e in (self.f_name, self.f_server):
+        for e in (self.f_name, self.f_server, self.n_name, self.n_server, self.n_user, self.n_psk,
+                  self.n_localid, self.n_realm, self.n_ike_proposal, self.n_esp_proposal):
             e.clear()
+        self.n_port.setText('443')
+        self.n_networks.clear()
+        for f in (self.n_cert, self.n_key):
+            f.clear()
+        self.n_auth.set_value('password')
+        self.n_ike.set_value('ikev1')
+        self.n_engine.set_value('openconnect')
+        self.n_traffic.set_value('split')
+        self.n_otp.setChecked(False)
+        self.n_otp_ipsec.setChecked(False)
+        self.n_dns.setChecked(True)
+        self.n_psk_remember.setChecked(True)
+        self._sync_tunnel_form()
         self.f_port.setText('1194')
         self.f_proto.set_value('udp')
         for f in (self.f_ca, self.f_cert, self.f_key, self.f_tls):
@@ -744,7 +1078,8 @@ class MainWindow(QWidget):
         v.setObjectName('muted')
         col.addWidget(v)
         col.addSpacing(6)
-        d = QLabel('A free and open-source graphical front end for OpenVPN on Linux. '
+        d = QLabel('A free and open-source graphical front end for VPN connections on Linux: OpenVPN, '
+                   'FortiGate SSL VPN, FortiGate IPsec and F5 BIG-IP. '
                    'Licensed under the GNU General Public License v3.0 or later.')
         d.setWordWrap(True)
         col.addWidget(d)
@@ -836,6 +1171,18 @@ class MainWindow(QWidget):
              'Not included. The openvpn program installed on your system creates the tunnel; this app '
              'controls it. OpenVPN is a registered trademark of OpenVPN Inc. This project is not '
              'affiliated with OpenVPN Inc.', 'https://openvpn.net/community/'),
+            ('openconnect', '', 'LGPL-2.1', None,
+             'Not included. Used for FortiGate SSL VPN and F5 BIG-IP connections when installed.',
+             'https://www.infradead.org/openconnect/'),
+            ('openfortivpn', '', 'GPL-3.0', None,
+             'Not included. Optional program for FortiGate SSL VPN connections.',
+             'https://github.com/adrienverge/openfortivpn'),
+            ('strongSwan (charon-cmd)', '', 'GPL-2.0', None,
+             'Not included. Used for FortiGate IPsec connections when installed.', 'https://strongswan.org'),
+            ('Trademarks', '', 'Notice', None,
+             'Fortinet, FortiGate and FortiToken are trademarks of Fortinet, Inc. F5 and BIG-IP are trademarks '
+             'of F5, Inc. OpenVPN is a registered trademark of OpenVPN Inc. All trademarks belong to their '
+             'owners. This project is not affiliated with or endorsed by any of them.', None),
         )
         for name, version, lic, fname, text, url in items:
             c, cl = card()
@@ -895,9 +1242,21 @@ class MainWindow(QWidget):
         ovpn, pk, dns = find_openvpn(), find_pkexec(), find_dns_script()
         rows = [
             (bool(ovpn), 'OpenVPN', ovpn or 'not installed – sudo apt install openvpn'),
-            (bool(pk), 'polkit (pkexec)', pk or 'not found – needed to start OpenVPN as root'),
+            (bool(pk), 'polkit (pkexec)', pk or 'not found – needed to start VPN connections as root'),
             (bool(dns), 'DNS helper', dns or 'none – pushed DNS servers are not applied'),
         ]
+        # The other VPN programs: listed when installed or when a profile needs them.
+        used = self._engines_in_use()
+        for finder, name, what, install in (
+                ('find_openconnect', 'openconnect', 'FortiGate SSL VPN and F5 BIG-IP',
+                 'sudo apt install openconnect vpnc-scripts'),
+                ('find_openfortivpn', 'openfortivpn', 'FortiGate SSL VPN (alternative program)',
+                 'sudo apt install openfortivpn ppp'),
+                ('find_charon_cmd', 'charon-cmd', 'FortiGate IPsec',
+                 'sudo apt install charon-cmd libcharon-extra-plugins libcharon-extauth-plugins')):
+            path = _tool(finder)
+            if path or name in used:
+                rows.append((bool(path), name, path or f'not installed – needed for {what}: {install}'))
         for ok, name, value in rows:
             w = QWidget()
             h = QHBoxLayout(w)
@@ -1111,6 +1470,8 @@ class MainWindow(QWidget):
         self._update_tray()
         for tabs, _ in self._tabsets.values():
             tabs.restyle()
+        for box in self.findChildren(NetworksEdit):
+            box.restyle()
         if self._page == PAGE_SETTINGS:
             self._fill_system_rows()
         self.orb.update()
@@ -1159,12 +1520,46 @@ class MainWindow(QWidget):
         else:
             self.toast.show_text('Could not change the setting (not authorised?)', 'error')
 
+    def _engines_in_use(self) -> set[str]:
+        """Programs the profiles need: 'openvpn', 'openconnect', 'openfortivpn', 'charon-cmd'."""
+        used = set()
+        for prof in self.store.profiles:
+            kind = kind_of(prof)
+            if kind == 'openvpn':
+                used.add('openvpn')
+            elif kind == 'fortinet-ipsec':
+                used.add('charon-cmd')
+            elif kind == 'f5':
+                used.add('openconnect')
+            else:
+                conn = self.connections.get(prof.id)
+                engine = self._tunnel_json(conn).get('engine') if conn else None
+                if engine is None:
+                    try:
+                        engine = tunnelcfg.TunnelConfig.load(prof.config).engine
+                    except (OSError, ValueError, AttributeError):
+                        engine = None
+                used.add(engine or 'openconnect')
+        return used
+
     def _check_environment(self):
+        """Warn about missing programs, but only for the kinds of VPN in use
+        (OpenVPN also when there are no profiles yet)."""
+        used = self._engines_in_use()
         problems = []
-        if not find_openvpn():
+        if (not self.store.profiles or 'openvpn' in used) and not find_openvpn():
             problems.append('OpenVPN is not installed. Install it with:  sudo apt install openvpn')
+        if 'openconnect' in used and not _tool('find_openconnect'):
+            problems.append('openconnect is not installed. It is needed for FortiGate SSL VPN and F5 BIG-IP '
+                            'profiles. Install it with:  sudo apt install openconnect vpnc-scripts')
+        if 'openfortivpn' in used and not _tool('find_openfortivpn'):
+            problems.append('openfortivpn is not installed. Install it with:  sudo apt install openfortivpn ppp')
+        if 'charon-cmd' in used and not _tool('find_charon_cmd'):
+            problems.append('charon-cmd (strongSwan) is not installed. It is needed for FortiGate IPsec profiles. '
+                            'Install it with:  sudo apt install charon-cmd libcharon-extra-plugins '
+                            'libcharon-extauth-plugins libstrongswan-standard-plugins')
         if not find_pkexec():
-            problems.append('pkexec (polkit) was not found. It is needed to start OpenVPN as root.')
+            problems.append('pkexec (polkit) was not found. It is needed to start VPN connections as root.')
         self.env_text.setText('\n'.join(problems))
         self.env_bar.setVisible(bool(problems))
 
@@ -1172,7 +1567,7 @@ class MainWindow(QWidget):
     def _ensure_connection(self, pid) -> Connection:
         if pid in self.connections:
             return self.connections[pid]
-        conn = Connection(self.store.get(pid), self)
+        conn = cm.make_connection(self.store.get(pid), self)    # OpenVPN or the other kinds
         Q = Qt.QueuedConnection
         conn.stateChanged.connect(lambda s, d, pid=pid: self._on_state(pid, s, d))
         conn.logLine.connect(lambda line, pid=pid: self._on_log(pid, line))
@@ -1184,6 +1579,9 @@ class MainWindow(QWidget):
         conn.challengeRequested.connect(lambda e, t, pid=pid: self._on_challenge(pid, e, t), Q)
         conn.openUrlRequested.connect(lambda url, pid=pid: self._on_open_url(pid, url), Q)
         conn.errorOccurred.connect(lambda msg, pid=pid: self._on_error(pid, msg), Q)
+        if hasattr(conn, 'formRequested'):            # FortiGate / F5 / IPsec connections
+            conn.formRequested.connect(lambda form, pid=pid: self._on_form(pid, form), Q)
+            conn.certRequested.connect(lambda info, pid=pid: self._on_cert(pid, info), Q)
         self.connections[pid] = conn
         return conn
 
@@ -1196,11 +1594,12 @@ class MainWindow(QWidget):
         self.list.blockSignals(True)
         self.list.clear()
         self._rows: dict[str, ProfileRow] = {}
+        mixed = self._show_kinds()
         for prof in self.store.profiles:
             it = QListWidgetItem()
             it.setData(Qt.UserRole, prof.id)
-            row = ProfileRow(prof.name)
-            it.setSizeHint(QSize(0, 56))
+            row = ProfileRow(prof.name, kind_label(kind_of(prof)) if mixed else '')
+            it.setSizeHint(QSize(0, 72 if mixed else 56))
             self.list.addItem(it)
             self.list.setItemWidget(it, row)
             self._rows[prof.id] = row
@@ -1215,6 +1614,11 @@ class MainWindow(QWidget):
         self._on_selection()
         self._sync_log_combo()
         self._update_tray()
+
+    def _show_kinds(self) -> bool:
+        """Show the VPN type under profile names: only once there is a non-OpenVPN
+        profile (an OpenVPN-only list looks as before)."""
+        return any(kind_of(p) != 'openvpn' for p in self.store.profiles)
 
     def _refresh_rows(self):
         for pid, row in getattr(self, '_rows', {}).items():
@@ -1278,6 +1682,9 @@ class MainWindow(QWidget):
         self.orb.set_state(c.state)
         if self.prof_name.full_text() != c.profile.name:
             self.prof_name.setText(c.profile.name)
+        kind = kind_of(c.profile)
+        self.prof_kind.setText(kind_label(kind))
+        self.prof_kind.setVisible(kind != 'openvpn' or self._show_kinds())
         attention = c.state == CONNECTED and (pid in self._route_warned or pid in self._overlaps)
         self.state_text.setText('Connected – needs attention' if attention else STATE_LABELS[c.state])
         self.state_text.setStyleSheet(f'color:{T["warn"] if attention else colour};')
@@ -1308,7 +1715,11 @@ class MainWindow(QWidget):
                         if c.state == CONNECTED and c.connected_since else '')
         self.t_down.set(format_bytes(c.bytes_in) if live else '')
         self.t_up.set(format_bytes(c.bytes_out) if live else '')
-        if not c.profile.apply_dns:
+        if kind != 'openvpn':
+            # IPsec does not apply VPN DNS servers (yet); the others follow the profile setting.
+            cfg = self._tunnel_json(c)
+            self.t_dns.set('VPN' if kind != 'fortinet-ipsec' and cfg.get('dns') else 'System')
+        elif not c.profile.apply_dns:
             self.t_dns.set('System')
         else:
             self.t_dns.set('VPN' if find_dns_script() else 'System')
@@ -1326,6 +1737,17 @@ class MainWindow(QWidget):
         self.btn.setEnabled(enabled)
         self.btn.setIcon(theme.icon('power', '#ffffff' if kind != 'busy' else T['text'], 20))
         self.btn.setIconSize(QSize(20, 20))
+
+    @staticmethod
+    def _tunnel_json(conn) -> dict:
+        """The connection's tunnel settings as a tunnel.json dict ({} if unknown)."""
+        cfg = getattr(conn, 'config', None)
+        if cfg is None:
+            return {}
+        try:
+            return cfg.to_json()
+        except Exception:          # never let a display detail break the window
+            return {}
 
     def _card_warning(self, c) -> str:
         pid, name = c.profile.id, c.profile.name
@@ -1590,6 +2012,59 @@ class MainWindow(QWidget):
         dlg = TextPromptDialog(conn.profile.name, text, echo=echo, parent=self._dialog_parent())
         self._run_prompt(pid, dlg, lambda ok: conn.answer_challenge(dlg.value()) if ok else conn.disconnect_vpn())
 
+    def _on_form(self, pid, form):
+        """A sign-in form from a FortiGate / F5 / IPsec connection."""
+        conn = self.connections.get(pid)
+        if not conn or not conn.busy:
+            return
+        for d in list(self._dialogs.get(pid, [])):        # a newer form replaces an open one
+            if isinstance(d, AuthFormDialog):
+                d.superseded = True
+                d.reject()
+        dlg = AuthFormDialog(conn.profile, form, parent=self._dialog_parent())
+
+        def done(ok):
+            if dlg.superseded:
+                return
+            if not ok:
+                conn.answer_form(form, None)
+                return
+            values = dlg.values()
+            prof = conn.profile
+            if dlg.remember is not None and dlg.username_field:
+                prof.remember_username = dlg.remember.isChecked()
+                prof.username = values.get(dlg.username_field, '').strip() if prof.remember_username else ''
+                self.store.save()
+            if 'psk' in dlg.remembered() and values.get('psk'):
+                self._save_psk(pid, values['psk'])
+            conn.answer_form(form, values)
+
+        self._run_prompt(pid, dlg, done)
+
+    def _save_psk(self, pid, psk: str):
+        try:
+            cfg = tunnelcfg.TunnelConfig.load(self.store.get(pid).config)
+            self.store.update_tunnel(pid, cfg, psk=psk)
+        except (OSError, ValueError, AttributeError) as e:
+            self._on_log(pid, f'[gui] Could not save the pre-shared key: {e}')
+
+    def _on_cert(self, pid, info):
+        """The gateway's certificate is not trusted: ask before pinning it."""
+        conn = self.connections.get(pid)
+        if not conn or not conn.busy:
+            return
+        for d in list(self._dialogs.get(pid, [])):
+            if isinstance(d, CertTrustDialog):
+                d.superseded = True
+                d.reject()
+        dlg = CertTrustDialog(conn.profile, info, parent=self._dialog_parent())
+
+        def done(ok):
+            if not dlg.superseded:
+                conn.answer_cert(info, ok)
+
+        self._run_prompt(pid, dlg, done)
+
     def _on_open_url(self, pid, url):
         q = QUrl(url)
         if q.scheme() not in ('https', 'http'):
@@ -1624,6 +2099,8 @@ class MainWindow(QWidget):
         conn = self.connections[pid]
         if conn.state != DISCONNECTED or self._quitting:
             return
+        if kind_of(conn.profile) != 'openvpn' and hasattr(conn, 'config'):
+            conn.config = None           # judge by tunnel.json as saved now, not a copy from earlier
         if conn.expects_full_tunnel:
             others = [o.profile.name for o in self.connections.values() if o is not conn and (
                 (o.state == CONNECTED and o.full_tunnel and o.routing_ok is not False)
@@ -1690,6 +2167,9 @@ class MainWindow(QWidget):
         if not pid:
             return
         prof = self.store.get(pid)
+        if kind_of(prof) != 'openvpn':
+            self._edit_tunnel_profile(prof)
+            return
         dlg = ProfileSettingsDialog(prof, find_dns_script() is not None, self)
         if dlg.exec():
             name = dlg.name.text().strip()
@@ -1702,9 +2182,94 @@ class MainWindow(QWidget):
             self.store.save()
             self._refresh_list()
 
+    def _edit_tunnel_profile(self, prof):
+        pid = prof.id
+        try:
+            data = tunnelcfg.TunnelConfig.load(prof.config).to_json()
+        except (OSError, ValueError, AttributeError) as e:
+            MessageDialog(self, 'Profile settings', 'The profile’s settings could not be read',
+                          str(e), icon_name='alert', icon_key='danger').exec()
+            return
+        has_psk = (prof.directory / tunnelcfg.PSK_FILE).is_file()
+        dlg = ProfileSettingsDialog(prof, True, self, tunnel=data, has_psk=has_psk,
+                                    parse_networks=tunnelcfg.parse_networks)
+        while dlg.exec():
+            forget_psk = dlg.forget_psk is not None and dlg.forget_psk.isChecked()
+            try:
+                # Read tunnel.json again: a connection in progress may have saved it while the
+                # dialog was open (a trusted certificate, the username). Change only what the
+                # dialog edits, so that is not undone.
+                new = tunnelcfg.TunnelConfig.load(prof.config).to_json()
+                remember, user = self._settings_username(prof, dlg, new)
+                if dlg.dns.isEnabled():
+                    new['dns'] = dlg.dns.isChecked()
+                if new.get('auth') != 'saml':
+                    new['username'] = user
+                if dlg.forget_cert is not None and dlg.forget_cert.isChecked():
+                    new['servercert'] = new['trusted_cert'] = ''
+                if new.get('kind') == 'fortinet-ipsec':
+                    ike, esp = dlg.proposals()
+                    new['ipsec'] = dict(new.get('ipsec') or {}, ike_proposal=ike, esp_proposal=esp)
+                cfg = self._config_with_routing(new, dlg)
+                self.store.update_tunnel(pid, cfg, forget_psk=forget_psk)
+            except (OSError, ValueError, AttributeError) as e:
+                dlg.error_text.setText(str(e))       # keep the dialog open with what was typed
+                dlg.error_bar.show()
+                continue
+            name = dlg.name.text().strip()
+            if name and name != prof.name:
+                self.store.rename(pid, name)
+            prof.remember_username = remember
+            prof.username = user if remember else ''
+            self.store.save()
+            conn = self.connections.get(pid)
+            if conn is not None and conn.state == DISCONNECTED and hasattr(conn, 'config'):
+                conn.config = cfg                     # the tiles show the new settings now
+            # A connection in progress keeps the settings it started with; it reads
+            # tunnel.json again when it connects next time.
+            self._refresh_list()
+            if conn is not None and conn.state != DISCONNECTED:
+                self.toast.show_text('Saved. The changes apply the next time you connect.', 'info')
+            break
+
+    @staticmethod
+    def _settings_username(prof, dlg, saved: dict) -> tuple[bool, str]:
+        """(remember username, username for tunnel.json) from the settings dialog.
+        ``saved`` is tunnel.json as it is on disk now."""
+        typed = dlg.username.text().strip()
+        if saved.get('kind') != 'fortinet-ipsec':
+            remember = dlg.remember.isChecked()
+            return remember, typed if remember else ''
+        # IPsec: the helper reads the username from tunnel.json. Without "Remember username"
+        # it is removed there after each connect and the sign-in form asks for it, so an
+        # empty field keeps what is stored, and only typing a username remembers it.
+        if not typed:
+            return prof.remember_username, '' if prof.remember_username else saved.get('username', '')
+        return prof.remember_username or dlg.username_changed(), typed
+
+    @staticmethod
+    def _config_with_routing(data: dict, dlg):
+        """A validated config with the dialog's traffic mode and networks. The Networks box
+        is hidden unless the mode is “Only these networks”: then its text must not stop the
+        save, so the stored networks (or none) are used when it does not fit."""
+        mode = dlg.traffic.value()
+        typed = dlg.network_list()                   # raises only for “Only these networks”
+        candidates = [typed]
+        if mode != 'split':
+            candidates += [list((data.get('routing') or {}).get('networks') or []), []]
+        for i, nets in enumerate(candidates):
+            try:
+                return tunnel_config(dict(data, routing={'mode': mode, 'networks': nets}))
+            except ValueError:
+                if i == len(candidates) - 1:
+                    raise
+
     def open_config(self):
         pid = self.current_pid()
         if not pid:
+            return
+        if kind_of(self.store.get(pid)) != 'openvpn':
+            self.edit_profile()          # no text file to edit: the settings are the config
             return
         path = self.store.get(pid).config
         if not _open_in_text_editor(path):
@@ -1735,6 +2300,7 @@ class MainWindow(QWidget):
         del self.connections[pid]
         self._errors.pop(pid, None)
         self._refresh_list()
+        self._check_environment()
         self.toast.show_text('Profile removed', 'info')
 
     def _list_menu(self, pos):

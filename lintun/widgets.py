@@ -8,7 +8,7 @@ from PySide6.QtCore import (Property, QEasingCurve, QPropertyAnimation, QRectF, 
                             Signal)
 from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import (QAbstractButton, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+                               QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import theme
 from .theme import T
@@ -295,9 +295,9 @@ class Dot(QWidget):
 
 
 class ProfileRow(QWidget):
-    """Row inside the profile list: status dot, name and state."""
+    """Row inside the profile list: status dot, name, VPN type (optional) and state."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, kind_label: str = ''):
         super().__init__()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 9, 20, 9)     # room for the list's scrollbar
@@ -306,12 +306,18 @@ class ProfileRow(QWidget):
         lay.addWidget(self.dot, 0, Qt.AlignVCenter)
         col = QVBoxLayout()
         col.setSpacing(1)
-        self.setToolTip(name)
+        self.setToolTip(f'{name}\n{kind_label}' if kind_label else name)
         self.name = ElideLabel(name)
         self.name.setObjectName('rowname')
+        col.addWidget(self.name)
+        self.kind = None
+        if kind_label:
+            self.kind = ElideLabel(kind_label)
+            self.kind.setObjectName('muted')
+            self.kind.setStyleSheet('font-size:11px;')
+            col.addWidget(self.kind)
         self.sub = ElideLabel('Disconnected')
         self.sub.setObjectName('rowsub')
-        col.addWidget(self.name)
         col.addWidget(self.sub)
         lay.addLayout(col, 1)
 
@@ -496,6 +502,10 @@ class Segmented(QWidget):
         for b in self._buttons.values():
             b.setEnabled(on)
 
+    def set_option_visible(self, key: str, on: bool):
+        """Show or hide one option (the caller keeps the value valid)."""
+        self._buttons[key].setVisible(on)
+
 
 class FileField(QWidget):
     """A path field with a Browse… button."""
@@ -528,3 +538,31 @@ class FileField(QWidget):
 
     def clear(self):
         self.edit.clear()
+
+
+class NetworksEdit(QPlainTextEdit):
+    """A small multi-line box for network ranges (one per line or comma separated),
+    styled like the single-line fields."""
+
+    def __init__(self, placeholder: str = '10.20.0.0/16\n192.168.50.0/24', lines: int = 3):
+        super().__init__()
+        self.setObjectName('netfield')
+        self.setPlaceholderText(placeholder)
+        self.setTabChangesFocus(True)
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        fm = self.fontMetrics()
+        self.setFixedHeight(fm.lineSpacing() * lines + 30)
+        self.restyle()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str):
+        self.setPlainText(text)
+
+    def restyle(self):
+        # The global style sheet only covers QLineEdit#field; mirror it here.
+        self.setStyleSheet('QPlainTextEdit#netfield{background:%(bg)s;border:1px solid %(border)s;'
+                           'border-radius:12px;padding:5px 8px;color:%(text)s;}'
+                           'QPlainTextEdit#netfield:focus{border:1px solid %(accent)s;}'
+                           'QPlainTextEdit#netfield:disabled{color:%(muted)s;}' % T)

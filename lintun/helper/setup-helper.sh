@@ -5,7 +5,10 @@
 #
 # If the .deb is installed it already ships the helper in /usr/libexec/lintun;
 # then only the polkit policy is added or removed. Otherwise (source install)
-# the helper is copied to /usr/local/libexec/lintun first.
+# the helper is copied to /usr/local/libexec/lintun first, together with the files
+# it uses: dns-resolved.sh (OpenVPN DNS), tunnel-script.sh (openconnect's
+# routes/DNS script for FortiGate and F5) and charon-cmd.conf (FortiGate IPsec).
+# The helper only uses these if they are root-owned and not writable by others.
 set -eu
 SRC=$(cd "$(dirname "$0")" && pwd)
 PACKAGED=/usr/libexec/lintun/lintun-helper
@@ -29,6 +32,8 @@ case "${1:-}" in
       install -d -m 755 -o root -g root "$LOCAL_DIR"
       install -m 755 -o root -g root "$SRC/lintun-helper" "$LOCAL_DIR/lintun-helper"
       install -m 755 -o root -g root "$SRC/../dns-resolved.sh" "$LOCAL_DIR/dns-resolved.sh"
+      install -m 755 -o root -g root "$SRC/../tunnel-script.sh" "$LOCAL_DIR/tunnel-script.sh"
+      install -m 644 -o root -g root "$SRC/charon-cmd.conf" "$LOCAL_DIR/charon-cmd.conf"
       HELPER=$LOCAL_DIR/lintun-helper
     fi
     install -d -m 755 "$(dirname "$POLICY")"
@@ -40,7 +45,8 @@ case "${1:-}" in
     ;;
   uninstall)
     remove_legacy
-    rm -f "$POLICY" "$LOCAL_DIR/lintun-helper" "$LOCAL_DIR/dns-resolved.sh"
+    rm -f "$POLICY" "$LOCAL_DIR/lintun-helper" "$LOCAL_DIR/dns-resolved.sh" \
+          "$LOCAL_DIR/tunnel-script.sh" "$LOCAL_DIR/charon-cmd.conf"
     rmdir "$LOCAL_DIR" 2>/dev/null || true
     echo "Removed: VPN connections ask for an administrator password again."
     ;;

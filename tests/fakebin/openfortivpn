@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Fake openfortivpn 1.21 for tests: no network, no root, no pppd.
+
+Prompts like the real one (stdout, no newline, answer read from stdin), log lines with
+the real "INFO:   " / "ERROR:  " prefixes, cookie via a single read() with
+--cookie-on-stdin, SIGTERM/SIGINT shutdown sequence ending in "Logged out.".
+
+Environment knobs (all optional):
+  FAKE_OFV_MODE      ok | badpass | otp | otp401 | cert | badcookie | drop | tunnelmode
+                     (otp401: the HTTP-401 token form; the prompt is the page text from
+                     "Please" up to "<", printed without ": " and without a newline)
+  FAKE_OFV_DNS       the "ns [a, b]" pair (default "10.0.0.53, 10.0.0.54")
+  FAKE_OFV_SUFFIX    the ns_suffix (default "corp.example"; "-" = none)
+  FAKE_OFV_PASSWORD  accepted password (default "secret")
+  FAKE_OFV_OTP       accepted one-time code (default "123456")
+  FAKE_OFV_DIGEST    the gateway certificate's sha256 (default f58b…)
+  FAKE_OFV_ROUTES    "1": also print "Registering route" lines (server routes)
+  FAKE_ARGV_FILE     if set, argv is written there as JSON
+"""
+import json, os, signal, sys, time
+
+E = os.environ.get
+args = sys.argv[1:]
+DIGEST = E("FAKE_OFV_DIGEST", "f58b0087" + "0" * 48 + "deadbeef")
+
+
+def opt(name, default=None):
+    for a in args:
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
+
+
+def say(msg, end="\n"):
+    sys.stdout.write(msg + end)
+    sys.stdout.flush()
+
+
+def ask(prompt):
+    say(prompt, end="")
+    line = sys.stdin.readline()
+    return line.rstrip("\n")
+
+
+if E("FAKE_ARGV_FILE"):
+    with open(E("FAKE_ARGV_FILE"), "w") as f:
+        json.dump({"argv": sys.argv, "env": dict(os.environ)}, f)
+
+mode = E("FAKE_OFV_MODE", "ok")
+dev = opt("--pppd-ifname", "ppp0")
+cookie = None
+if "--cookie-on-stdin" in args:
+    cookie = os.read(0, 4096).decode(errors="replace").split("\n")[0].strip()
+    if not cookie.startswith("SVPNCOOKIE="):
+        cookie = "SVPNCOOKIE=" + cookie
+elif opt("--username"):
+    password = ask("VPN account password: ")
+elif not opt("--user-cert"):
+    say("ERROR:  Specify a username.")
+    sys.exit(0)
+
+if mode == "cert" and opt("--trusted-cert") != DIGEST:
+    for _ in range(2):                       # printed twice: the logout attempt reconnects
+        for line in ("Gateway certificate validation failed, and the certificate digest is not "
+                     "in the local whitelist. If you trust it, rerun with:",
+                     f"    --trusted-cert {DIGEST}",
+                     "or add this line to your configuration file:",
+                     f"    trusted-cert = {DIGEST}", "Gateway certificate:", "    subject:",
+                     "        C=SI", "        O=Test Org", "        CN=fakegw.local", "    issuer:",
+                     "        CN=fakegw.local", "    sha256 digest:", f"        {DIGEST}"):
+            say("ERROR:  " + line)
+        say("INFO:   Closed connection to gateway.")
+    say("INFO:   Could not log out.")
+    sys.exit(1)
+
+say("INFO:   Connected to gateway.")
+if cookie is None and opt("--username"):
+    if password != E("FAKE_OFV_PASSWORD", "secret") or mode == "badpass":
+        say("ERROR:  Could not authenticate to gateway. Please check the password, client "
+            "certificate, etc.")
+        say("INFO:   Closed connection to gateway.")
+        say("INFO:   Logged out.")
+        sys.exit(1)
+    if mode in ("otp", "otp401"):
+        if mode == "otp":
+            code = ask("Two-factor authentication token: ")
+        else:                                # http.c try_otp_auth + read_password
+            code = ask("Please enter your OTP code")
+            say("")
+        if not code:
+            say("ERROR:  No token specified")
+        if code != E("FAKE_OFV_OTP", "123456"):
+            say("ERROR:  Could not authenticate to gateway. Please check the password, client "
+                "certificate, etc.")
+            say("INFO:   Closed connection to gateway.")
+            say("INFO:   Logged out.")
+            sys.exit(1)
+say("INFO:   Authenticated.")
+if mode == "badcookie" or (cookie and "bad" in cookie):
+    say("ERROR:  Could not get VPN configuration (HTTP status code).")
+    say("INFO:   Closed connection to gateway.")
+    say("INFO:   Logged out.")
+    sys.exit(1)
+say("INFO:   Remote gateway has allocated a VPN.")
+if mode == "tunnelmode":
+    say("ERROR:  Could not authenticate to the gateway. Please make sure tunnel mode is allowed "
+        "by the gateway, check the realm, etc.")
+    say("INFO:   Closed connection to gateway.")
+    say("INFO:   Logged out.")
+    sys.exit(0)                               # yes, 0: the exit code means nothing
+if E("FAKE_OFV_ROUTES") == "1":
+    say("INFO:   Registering route 10.9.0.0/255.255.0.0 via 10.212.134.200")
+sys.stderr.write("Using interface ppp0\nConnect: ppp0 <--> /dev/pts/7\n")
+sys.stderr.flush()
+suffix = E("FAKE_OFV_SUFFIX", "corp.example")
+say(f"INFO:   Got addresses: [10.212.134.200], ns [{E('FAKE_OFV_DNS', '10.0.0.53, 10.0.0.54')}]"
+    + (f", ns_suffix [{suffix}]" if suffix != "-" else ""))
+say("INFO:   Negotiation complete.")
+sys.stderr.write(f"Renamed interface ppp0 to {dev}\nlocal  IP address 10.212.134.200\n"
+                 "remote IP address 169.254.2.1\n")
+sys.stderr.flush()
+say(f"INFO:   Interface {dev} is UP.")
+say("INFO:   Setting new routes...")
+say("INFO:   Adding VPN nameservers...")
+say("INFO:   Tunnel is up and running.")
+
+got = []
+for s in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, lambda n, f: got.append(n))
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+deadline = time.time() + (0.5 if mode == "drop" else 3600)
+while not got and time.time() < deadline:
+    time.sleep(0.05)
+if not got:
+    say("ERROR:  pppd: The link was terminated because the peer is not responding to echo requests.")
+say("INFO:   Cancelling threads...")
+say("INFO:   Cleanup, joining threads...")
+say(f"INFO:   Setting {dev} interface down.")
+if got:
+    say("INFO:   pppd: The link was terminated by the modem hanging up.")
+say("INFO:   Terminated pppd.")
+say("INFO:   Closed connection to gateway.")
+say("INFO:   Logged out.")
+sys.exit(0)

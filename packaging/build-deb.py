@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import textwrap
 import zipfile
 from pathlib import Path
 
@@ -37,6 +38,46 @@ PLUGIN_DIRS = ("platforms", "platformthemes", "platforminputcontexts", "imagefor
 # Lintun only draws SVG icons and PNGs (built into QtGui); other image plugins pull in more libraries.
 IMAGE_PLUGINS = ("libqsvg.so", "libqico.so", "libqgif.so")
 MAINTAINER = "Vlad <vlad@minimax-converter.com>"
+
+# What the four VPN kinds need at run time (Ubuntu 24.04 / Mint 22 package names; some are in
+# universe, which Mint enables by default). openconnect: FortiGate SSL VPN and F5 BIG-IP, with the
+# stock vpnc-script our tunnel-script.sh wraps; openfortivpn + ppp: the FortiGate fallback;
+# charon-cmd + plugins (eap-identity is in libcharon-extra-plugins): FortiGate IPsec;
+# ip (iproute2): per-tunnel routes; python3-gi + WebKitGTK: the single sign-on window (lintun-sso).
+# openconnect >= 9.12 rules out Debian 12 (9.01): the package targets Ubuntu 24.04+ / Mint 22+.
+TUNNEL_DEPENDS = ("openconnect (>= 9.12)", "vpnc-scripts", "openfortivpn", "ppp", "charon-cmd",
+                  "libstrongswan-standard-plugins", "libcharon-extauth-plugins",
+                  "libcharon-extra-plugins", "iproute2", "python3-gi",
+                  "gir1.2-gtk-3.0", "gir1.2-webkit2-4.1", "gir1.2-soup-3.0")
+BASE_DEPENDS = ("python3 (>= 3.10)", "openvpn", "pkexec | policykit-1") + TUNNEL_DEPENDS
+# resolvectl (systemd-resolved) sets the VPN DNS per tunnel for FortiGate / F5. It is only
+# recommended: systemd-resolved conflicts with resolvconf, and a hard dependency would make apt
+# remove resolvconf (and change the machine's DNS setup) on systems that use it. Without
+# resolvectl the tunnels still connect; tunnel-script.sh / the helper log that the VPN DNS was
+# not applied, and OpenVPN uses /etc/openvpn/update-resolv-conf instead.
+RECOMMENDS = ("polkitd | policykit-1", "systemd-resolved")
+
+# Installed into /usr/libexec/lintun (root-owned; the helper refuses auxiliary files that are not
+# owned like itself or are group/world-writable): source path, file name, mode.
+LIBEXEC_FILES = (("lintun/helper/lintun-helper", "lintun-helper", 0o755),
+                 ("lintun/dns-resolved.sh", "dns-resolved.sh", 0o755),
+                 ("lintun/tunnel-script.sh", "tunnel-script.sh", 0o755),
+                 ("lintun/helper/charon-cmd.conf", "charon-cmd.conf", 0o644))
+# Programs inside the app directory that must stay executable.
+APP_EXECUTABLES = ("bin/lintun", "lintun/sso/lintun-sso")
+
+# Newest first; dates in RFC 5322 form as Debian changelogs require.
+CHANGELOG = (
+    ("1.1.0", "Thu, 03 Dec 2026 12:00:00 +0000", (
+        "FortiGate SSL VPN (openconnect, or openfortivpn), F5 BIG-IP (openconnect) and"
+        " FortiGate IPsec (strongSwan charon-cmd) connections, next to OpenVPN.",
+        "Split tunnelling by default for the new kinds: only the networks you choose go"
+        " through the VPN, so other VPNs keep working.",
+        "Single sign-on (SAML) window, FortiToken codes, client certificates, gateway"
+        " certificate pinning.",
+        "Tagline is now \"VPN GUI for Linux\".")),
+    ("1.0.0", "Tue, 01 Dec 2026 12:00:00 +0000", ("Release 1.0.0.",)),
+)
 
 
 def run(cmd, **kw):
@@ -159,7 +200,9 @@ def system_depends(vendor: Path) -> list[str]:
     for p in sorted(pkgs):
         if p in ("libc6", "libgcc-s1", "libstdc++6"):
             continue
-        # Ubuntu 24.04 renamed some packages for 64-bit time_t; Debian 12 uses the old names.
+        # Ubuntu 24.04 renamed some packages for 64-bit time_t; the old names are kept as
+        # alternatives for derivatives that did not rename them (Debian 12 itself cannot
+        # install the package: its openconnect is too old).
         deps.append(f"{p} | {p[:-3]}" if p.endswith("t64") else p)
     return ["libc6 (>= 2.34)", "libstdc++6", "libgcc-s1"] + deps
 
@@ -169,21 +212,32 @@ Version: {version}
 Architecture: amd64
 Maintainer: {maintainer}
 Installed-Size: {size}
-Depends: python3 (>= 3.10), openvpn, pkexec | policykit-1, {depends}
-Recommends: polkitd | policykit-1
+Depends: {depends}
+Recommends: {recommends}
 Section: net
 Priority: optional
 Description: {tagline}
- {name} is a free, open-source graphical front end for OpenVPN on Linux. Import
- your .ovpn files or set up a connection by hand, then connect with one click.
- It shows live status, traffic and logs, handles username/password, OTP and
- web sign-in, applies the VPN's DNS servers, and sits in the system tray.
+ {name} is a free, open-source graphical front end for VPN connections on
+ Linux. It connects to:
+  - OpenVPN (import .ovpn files or set one up by hand)
+  - FortiGate SSL VPN (through openconnect, or openfortivpn)
+  - F5 BIG-IP (through openconnect)
+  - FortiGate IPsec dial-up (through strongSwan charon-cmd)
+ .
+ It shows live status, traffic and logs, and handles passwords, one-time codes
+ (e.g. FortiToken), client certificates and single sign-on (SAML) in its own
+ window. For FortiGate, F5 and IPsec it sends only the networks you choose
+ through the VPN by default, so several VPNs can be connected at once. It
+ applies the VPN's DNS servers (for FortiGate and F5 through systemd-resolved;
+ not yet for IPsec) and sits in the system tray.
  .
  Connecting can optionally work without an administrator password through a
  small sanitising helper (off by default).
  .
- Not affiliated with OpenVPN Inc. OpenVPN is a registered trademark of
- OpenVPN Inc.
+ Not affiliated with or endorsed by Fortinet, F5 or OpenVPN Inc. FortiGate
+ and FortiToken are trademarks of Fortinet, Inc.; F5 and BIG-IP are
+ trademarks of F5, Inc.; OpenVPN is a registered trademark of OpenVPN Inc.
+ All other trademarks belong to their respective owners.
 """
 
 POSTINST = """#!/bin/sh
@@ -241,6 +295,24 @@ License: ISC
 """
 
 
+def control_text(size_kb: int, lib_depends: list[str]) -> str:
+    """The DEBIAN/control file: our fixed dependencies plus the bundle's system libraries."""
+    return CONTROL.format(
+        version=__version__, maintainer=MAINTAINER, size=size_kb,
+        depends=", ".join([*BASE_DEPENDS, *lib_depends]), recommends=", ".join(RECOMMENDS),
+        tagline=APP_TAGLINE, name=APP_NAME)
+
+
+def changelog_text() -> str:
+    out = []
+    for version, date, items in CHANGELOG:
+        out.append(f"lintun ({version}) stable; urgency=medium\n\n")
+        for item in items:
+            out.append("  * " + "\n    ".join(textwrap.wrap(item, 74)) + "\n")
+        out.append(f"\n -- {MAINTAINER}  {date}\n\n")
+    return "".join(out).rstrip("\n") + "\n"
+
+
 def copy_tree(src: Path, dst: Path):
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
@@ -261,6 +333,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--wheels", type=Path, default=ROOT / "build" / "wheels")
     args = ap.parse_args()
+    missing = [rel for rel in [src for src, _, _ in LIBEXEC_FILES] + list(APP_EXECUTABLES)
+               if not (ROOT / rel).is_file()]
+    if missing:
+        sys.exit("Missing from the source tree: " + ", ".join(missing))
+    if CHANGELOG[0][0] != __version__:
+        sys.exit(f"Add a CHANGELOG entry for {__version__} first.")
 
     build = ROOT / "build" / "deb"
     pkg = build / "lintun"
@@ -289,8 +367,8 @@ def main():
     os.symlink("../lib/lintun/bin/lintun", pkg / "usr/bin/lintun")
     libexec = pkg / "usr/libexec/lintun"
     libexec.mkdir(parents=True)
-    shutil.copy(ROOT / "lintun/helper/lintun-helper", libexec / "lintun-helper")
-    shutil.copy(ROOT / "lintun/dns-resolved.sh", libexec / "dns-resolved.sh")
+    for src, name, _mode in LIBEXEC_FILES:
+        shutil.copy(ROOT / src, libexec / name)
     for rel, src in (("usr/share/applications/lintun.desktop", "data/lintun.desktop"),
                      ("usr/share/icons/hicolor/scalable/apps/lintun.svg", "data/lintun.svg"),
                      ("usr/share/doc/lintun/README.md", "README.md")):
@@ -299,18 +377,20 @@ def main():
     doc = pkg / "usr/share/doc/lintun"
     (doc / "copyright").write_text(COPYRIGHT.format(maintainer=MAINTAINER, pyside=PYSIDE_VERSION))
     with gzip.open(doc / "changelog.gz", "wt") as f:
-        f.write(f"lintun ({__version__}) stable; urgency=medium\n\n  * Release {__version__}.\n\n"
-                f" -- {MAINTAINER}  Tue, 01 Dec 2026 12:00:00 +0000\n")
+        f.write(changelog_text())
     normalise_modes(pkg)
+    # Set exact modes for files whose permissions matter, whatever the checkout's modes were.
+    for _src, name, mode in LIBEXEC_FILES:
+        (libexec / name).chmod(mode)
+    for rel in APP_EXECUTABLES:
+        (app / rel).chmod(0o755)
 
     print("Finding system library dependencies…")
     depends = system_depends(vendor)
     size_kb = sum(f.stat().st_size for f in pkg.rglob("*") if f.is_file() and not f.is_symlink()) // 1024
     debian = pkg / "DEBIAN"
     debian.mkdir()
-    (debian / "control").write_text(CONTROL.format(
-        version=__version__, maintainer=MAINTAINER, size=size_kb, depends=", ".join(depends),
-        tagline=APP_TAGLINE, name=APP_NAME))
+    (debian / "control").write_text(control_text(size_kb, depends))
     for name, text in (("postinst", POSTINST), ("prerm", PRERM), ("postrm", POSTRM)):
         (debian / name).write_text(text)
         (debian / name).chmod(0o755)
@@ -320,7 +400,7 @@ def main():
     out = dist / f"lintun_{__version__}_amd64.deb"
     subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(pkg), str(out)], check=True)
     print(f"\nBuilt {out} ({out.stat().st_size >> 20} MB, installs {size_kb >> 10} MB)")
-    print("Depends:", ", ".join(["python3 (>= 3.10)", "openvpn", "pkexec | policykit-1"] + depends))
+    print("Depends:", ", ".join([*BASE_DEPENDS, *depends]))
 
 
 if __name__ == "__main__":
